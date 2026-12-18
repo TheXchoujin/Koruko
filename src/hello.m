@@ -8,6 +8,11 @@
 #import <libkern/OSCacheControl.h>
 
 #define KB_PAGE 0x4000ULL
+#ifndef MAP_JIT
+#define MAP_JIT 0x800
+#endif
+
+extern int csops(pid_t, unsigned int, void *, size_t);
 
 static uintptr_t kb_slide(void) {
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -16,6 +21,23 @@ static uintptr_t kb_slide(void) {
             return (uintptr_t)_dyld_get_image_vmaddr_slide(i);
     }
     return 0;
+}
+
+static bool kb_can_exec(void) {
+    uint32_t flags = 0;
+    int rc = csops(getpid(), 0, &flags, sizeof(flags));
+    bool dbg = (rc == 0) && (flags & 0x10000000);
+
+    errno = 0;
+    void *p = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    int e = errno;
+    bool jit = (p != MAP_FAILED);
+    if (jit) munmap(p, KB_PAGE);
+
+    NSLog(@"[KB] gate csops_rc=%d flags=0x%08x debugged=%d map_jit=%d errno=%d",
+          rc, flags, dbg, jit, e);
+    return dbg || jit;
 }
 
 static bool kb_unlock(uintptr_t a) {
@@ -28,17 +50,6 @@ static bool kb_unlock(uintptr_t a) {
     void *r = mmap((void *)page, KB_PAGE, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
     NSLog(@"[KB] A remap rw -> %p errno=%d", r, errno);
-    if (r != MAP_FAILED) {
-        memcpy((void *)page, buf, KB_PAGE);
-        free(buf);
-        sys_icache_invalidate((void *)page, KB_PAGE);
-        return true;
-    }
-
-    errno = 0;
-    r = mmap((void *)page, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
-             MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-    NSLog(@"[KB] B remap rwx -> %p errno=%d", r, errno);
     if (r != MAP_FAILED) {
         memcpy((void *)page, buf, KB_PAGE);
         free(buf);
@@ -109,10 +120,12 @@ static void *kb_install(void *arg) {
     for (int i = 0; i < 600 && !s; i++) { s = kb_slide(); if (!s) usleep(100000); }
     if (!s) { NSLog(@"[KB] no framework"); return NULL; }
 
+    if (!kb_can_exec()) { NSLog(@"[KB] no exec capability - not installing"); return NULL; }
+
     uintptr_t addr = s + 0x3016334;
     uint32_t *p = (uint32_t *)addr;
-    NSLog(@"[KB] addr=%p page=%p before=%08x %08x %08x %08x",
-          (void *)addr, (void *)(addr & ~(KB_PAGE - 1)), p[0], p[1], p[2], p[3]);
+    NSLog(@"[KB] addr=%p before=%08x %08x %08x %08x",
+          (void *)addr, p[0], p[1], p[2], p[3]);
 
     if (!kb_unlock(addr)) { NSLog(@"[KB] unlock failed"); return NULL; }
 
@@ -134,10 +147,7 @@ static void *kb_install(void *arg) {
           ok, p[0], p[1], p[2], p[3], (unsigned long long)*(uint64_t *)(p + 2));
 
     kb_exec(addr);
-
-    NSLog(@"[KB] selftest calling through patched page");
-    bool tr = ((bool (*)(int, int))addr)(50, 1);
-    NSLog(@"[KB] selftest returned %d", tr);
+    NSLog(@"[KB] install complete");
     return NULL;
 }
 
