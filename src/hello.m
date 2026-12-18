@@ -38,11 +38,6 @@ static int kb_prot(uintptr_t page) {
     return info.protection;
 }
 
-static bool kb_writable(uintptr_t page) {
-    int p = kb_prot(page);
-    return p >= 0 && (p & VM_PROT_WRITE);
-}
-
 static bool kb_executable(uintptr_t page) {
     int p = kb_prot(page);
     return p >= 0 && (p & VM_PROT_EXECUTE);
@@ -87,43 +82,55 @@ static void *kb_install(void *arg) {
     uintptr_t addr = s + 0x3016334;
     uintptr_t page = addr & ~(KB_PAGE - 1);
     uint32_t *p = (uint32_t *)addr;
-    NSLog(@"[KB] page=%p prot=%d", (void *)page, kb_prot(page));
-    NSLog(@"[KB] addr=%p before=%08x %08x %08x %08x",
-          (void *)addr, p[0], p[1], p[2], p[3]);
-
-    void *echo = kb_jit_prepare((void *)page, KB_PAGE);
-    NSLog(@"[KB] prepare echo=%p prot=%d writable=%d", echo, kb_prot(page), kb_writable(page));
-
-    if (!kb_writable(page)) {
-        kern_return_t kw = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
-                                      VM_PROT_READ | VM_PROT_WRITE);
-        NSLog(@"[KB] rw fallback kr=%d prot=%d", kw, kb_prot(page));
-    }
+    NSLog(@"[KB] page=%p prot=%d addr=%p", (void *)page, kb_prot(page), (void *)addr);
+    NSLog(@"[KB] before=%08x %08x %08x %08x", p[0], p[1], p[2], p[3]);
 
     uint32_t saved[4];
     memcpy(saved, p, 16);
+
     void *t = kb_tramp(addr + 16, saved, 4);
-    NSLog(@"[KB] tramp=%p", t);
-    if (!t) return NULL;
+    if (!t) { NSLog(@"[KB] tramp mmap failed errno=%d", errno); return NULL; }
+
+    void *te = kb_jit_prepare(t, KB_PAGE);
+    sys_icache_invalidate(t, KB_PAGE);
+    NSLog(@"[KB] tramp=%p echo=%p prot=%d exec=%d", t, te, kb_prot((uintptr_t)t),
+          kb_executable((uintptr_t)t));
+    if (!kb_executable((uintptr_t)t)) {
+        NSLog(@"[KB] tramp not executable - aborting, target untouched");
+        return NULL;
+    }
     orig_trigger = (bool (*)(int, int))t;
 
-    *(uint64_t *)(p + 2) = (uint64_t)kb_trigger;
-    p[1] = 0xD61F0200;
-    p[0] = 0x58000050;
-    sys_icache_invalidate(p, 16);
+    uint8_t *src = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
+                        MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (src == MAP_FAILED) { NSLog(@"[KB] src mmap failed errno=%d", errno); return NULL; }
+    memcpy(src, (void *)page, KB_PAGE);
+    NSLog(@"[KB] src=%p copied", src);
 
-    bool ok = (p[0] == 0x58000050 && p[1] == 0xD61F0200);
-    NSLog(@"[KB] write_ok=%d prot=%d stub=%08x %08x lit=%016llx",
-          ok, kb_prot(page), p[0], p[1], (unsigned long long)*(uint64_t *)(p + 2));
+    uint32_t *q = (uint32_t *)(src + (addr - page));
+    *(uint64_t *)(q + 2) = (uint64_t)kb_trigger;
+    q[1] = 0xD61F0200;
+    q[0] = 0x58000050;
+
+    vm_address_t dst = (vm_address_t)page;
+    vm_prot_t gotp = 0, gotm = 0;
+    kern_return_t kr = vm_remap(mach_task_self(), &dst, KB_PAGE, 0,
+                                VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                mach_task_self(), (vm_address_t)src, FALSE,
+                                &gotp, &gotm, VM_INHERIT_NONE);
+    NSLog(@"[KB] remap kr=%d dst=%p prot=%d max=%d", kr, (void *)dst, gotp, gotm);
+    if (kr != KERN_SUCCESS) { NSLog(@"[KB] remap failed - page untouched"); return NULL; }
+
+    sys_icache_invalidate((void *)page, KB_PAGE);
+    NSLog(@"[KB] after remap prot=%d bytes=%08x %08x %08x", kb_prot(page), p[0], p[1], p[2]);
+
+    void *echo = kb_jit_prepare((void *)page, KB_PAGE);
+    NSLog(@"[KB] target prepare echo=%p prot=%d exec=%d", echo, kb_prot(page), kb_executable(page));
 
     if (!kb_executable(page)) {
-        void *e2 = kb_jit_prepare((void *)page, KB_PAGE);
-        NSLog(@"[KB] reprepare echo=%p prot=%d exec=%d", e2, kb_prot(page), kb_executable(page));
-        if (!kb_executable(page)) {
-            kern_return_t kx = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
-                                          VM_PROT_READ | VM_PROT_EXECUTE);
-            NSLog(@"[KB] rx fallback kr=%d prot=%d", kx, kb_prot(page));
-        }
+        kern_return_t kx = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
+                                      VM_PROT_READ | VM_PROT_EXECUTE);
+        NSLog(@"[KB] rx fallback kr=%d prot=%d", kx, kb_prot(page));
     }
 
     NSLog(@"[KB] install complete prot=%d exec=%d", kb_prot(page), kb_executable(page));
