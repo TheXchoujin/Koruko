@@ -6,16 +6,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Randomblock1/theos-action@v1
-      - name: Build Dobby
+      - name: Fetch prebuilt Dobby
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build
-          git clone --depth 1 https://github.com/jmpews/Dobby.git
-          cd Dobby && mkdir b && cd b
-          cmake .. -DCMAKE_TOOLCHAIN_FILE=cmake/ios.toolchain.cmake -DPLATFORM=OS64 -DARCHS=arm64 -DCMAKE_BUILD_TYPE=Release -G Ninja
-          ninja
-          find . -name 'libdobby.a' -exec cp {} "$GITHUB_WORKSPACE/" \;
-          cp -r ../include "$GITHUB_WORKSPACE/dobbyinclude"
+          set -eux
+          mkdir -p deps
+          curl -sSL -o /tmp/dobby.tgz https://github.com/jmpews/Dobby/releases/download/latest/dobby-iphoneos-all.tar.gz
+          tar -xzf /tmp/dobby.tgz -C deps
+          find deps -type f | sort
+          LIB=$(find deps -name 'libdobby.a' -path '*arm64*' | grep -i release | head -1 || true)
+          if [ -z "$LIB" ]; then LIB=$(find deps -name 'libdobby.a' -path '*arm64*' | head -1); fi
+          if [ -z "$LIB" ]; then LIB=$(find deps -name 'libdobby.a' | head -1); fi
+          HDR=$(find deps -name 'dobby.h' | head -1)
+          echo "LIB=$LIB"
+          echo "HDR=$HDR"
+          file "$LIB" || true
+          cp "$LIB" ./libdobby.a
+          mkdir -p dobbyinclude
+          cp "$HDR" dobbyinclude/dobby.h
+          test -s libdobby.a
+          test -s dobbyinclude/dobby.h
       - name: Build
         run: make
       - uses: actions/upload-artifact@v4
