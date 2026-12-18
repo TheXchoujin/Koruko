@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
+#import <mach/mach_vm.h>
 #import <pthread.h>
 #import <unistd.h>
 #import <errno.h>
@@ -25,22 +26,35 @@ static void *kb_jit_prepare(void *addr, size_t len) {
     __asm__ volatile("mov x16, #1\n brk #0xf00d\n ret");
 }
 
+static int kb_prot(uintptr_t page) {
+    mach_vm_address_t a = (mach_vm_address_t)page;
+    mach_vm_size_t sz = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
+                                      (vm_region_info_t)&info, &cnt, &obj);
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+    if (kr != KERN_SUCCESS) return -1;
+    return info.protection;
+}
+
+static bool kb_writable(uintptr_t page) {
+    int p = kb_prot(page);
+    return p >= 0 && (p & VM_PROT_WRITE);
+}
+
+static bool kb_executable(uintptr_t page) {
+    int p = kb_prot(page);
+    return p >= 0 && (p & VM_PROT_EXECUTE);
+}
+
 static bool kb_can_exec(void) {
     uint32_t flags = 0;
     int rc = csops(getpid(), 0, &flags, sizeof(flags));
     bool dbg = (rc == 0) && (flags & 0x10000000);
     NSLog(@"[KB] gate csops_rc=%d flags=0x%08x debugged=%d", rc, flags, dbg);
     return dbg;
-}
-
-static bool kb_prepare(uintptr_t page) {
-    for (int i = 0; i < 20; i++) {
-        void *r = kb_jit_prepare((void *)page, KB_PAGE);
-        if (r != NULL) { NSLog(@"[KB] prepared %p after %d", r, i + 1); return true; }
-        usleep(100000);
-    }
-    NSLog(@"[KB] prepare never succeeded");
-    return false;
 }
 
 static void *kb_tramp(uintptr_t cont, const uint32_t *orig, int n) {
@@ -74,15 +88,18 @@ static void *kb_install(void *arg) {
     uintptr_t addr = s + 0x3016334;
     uintptr_t page = addr & ~(KB_PAGE - 1);
     uint32_t *p = (uint32_t *)addr;
+    NSLog(@"[KB] page=%p prot=%d", (void *)page, kb_prot(page));
     NSLog(@"[KB] addr=%p before=%08x %08x %08x %08x",
           (void *)addr, p[0], p[1], p[2], p[3]);
 
-    kb_prepare(page);
+    void *echo = kb_jit_prepare((void *)page, KB_PAGE);
+    NSLog(@"[KB] prepare echo=%p prot=%d writable=%d", echo, kb_prot(page), kb_writable(page));
 
-    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
-                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    NSLog(@"[KB] C vm_protect rw+copy kr=%d", kr);
-    if (kr != KERN_SUCCESS) return NULL;
+    if (!kb_writable(page)) {
+        kern_return_t kw = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
+                                      VM_PROT_READ | VM_PROT_WRITE);
+        NSLog(@"[KB] rw fallback kr=%d prot=%d", kw, kb_prot(page));
+    }
 
     uint32_t saved[4];
     memcpy(saved, p, 16);
@@ -97,12 +114,20 @@ static void *kb_install(void *arg) {
     sys_icache_invalidate(p, 16);
 
     bool ok = (p[0] == 0x58000050 && p[1] == 0xD61F0200);
-    NSLog(@"[KB] write_ok=%d after=%08x %08x %08x %08x %016llx",
-          ok, p[0], p[1], p[2], p[3], (unsigned long long)*(uint64_t *)(p + 2));
+    NSLog(@"[KB] write_ok=%d prot=%d stub=%08x %08x lit=%016llx",
+          ok, kb_prot(page), p[0], p[1], (unsigned long long)*(uint64_t *)(p + 2));
 
-    void *again = kb_jit_prepare((void *)page, KB_PAGE);
-    NSLog(@"[KB] reprepare -> %p", again);
-    NSLog(@"[KB] install complete");
+    if (!kb_executable(page)) {
+        void *e2 = kb_jit_prepare((void *)page, KB_PAGE);
+        NSLog(@"[KB] reprepare echo=%p prot=%d exec=%d", e2, kb_prot(page), kb_executable(page));
+        if (!kb_executable(page)) {
+            kern_return_t kx = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
+                                          VM_PROT_READ | VM_PROT_EXECUTE);
+            NSLog(@"[KB] rx fallback kr=%d prot=%d", kx, kb_prot(page));
+        }
+    }
+
+    NSLog(@"[KB] install complete prot=%d exec=%d", kb_prot(page), kb_executable(page));
     return NULL;
 }
 
