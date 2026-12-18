@@ -83,6 +83,7 @@ static bool kb_trigger(int rate, int start) {
 
 static void *kb_install(void *arg) {
     uintptr_t s = 0;
+    kern_return_t kr;
     for (int i = 0; i < 600 && !s; i++) { s = kb_slide(); if (!s) usleep(100000); }
     if (!s) { NSLog(@"[KB] no framework"); return NULL; }
 
