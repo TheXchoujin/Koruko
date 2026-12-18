@@ -2,25 +2,37 @@
 #import <mach-o/dyld.h>
 #import <pthread.h>
 #import <unistd.h>
+#import "dobby.h"
 
-static void *kb_watch(void *arg) {
-    for (int i = 0; i < 300; i++) {
-        for (uint32_t j = 0; j < _dyld_image_count(); j++) {
-            const char *n = _dyld_get_image_name(j);
-            if (n && strstr(n, "UnityFramework")) {
-                NSLog(@"[KB] FOUND %s slide=0x%lx", n, (unsigned long)_dyld_get_image_vmaddr_slide(j));
-                return NULL;
-            }
-        }
-        usleep(100000);
+static uintptr_t kb_slide(void) {
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *n = _dyld_get_image_name(i);
+        if (n && strstr(n, "UnityFramework"))
+            return (uintptr_t)_dyld_get_image_vmaddr_slide(i);
     }
-    NSLog(@"[KB] UnityFramework never appeared");
+    return 0;
+}
+
+static bool (*orig_trigger)(int, int);
+
+static bool kb_trigger(int rate, int start) {
+    bool r = orig_trigger(rate, start);
+    NSLog(@"[KB] rate=%d -> %s", rate, r ? "MAKE" : "miss");
+    return r;
+}
+
+static void *kb_install(void *arg) {
+    uintptr_t s = 0;
+    for (int i = 0; i < 600 && !s; i++) { s = kb_slide(); if (!s) usleep(100000); }
+    if (!s) { NSLog(@"[KB] no framework"); return NULL; }
+    int r = DobbyHook((void *)(s + 0x3016334), (void *)kb_trigger, (void **)&orig_trigger);
+    NSLog(@"[KB] hook IsTriggerByRate rc=%d", r);
     return NULL;
 }
 
 __attribute__((constructor))
 static void kb_init(void) {
-    NSLog(@"[KB] loaded. own slide=0x%lx", (unsigned long)_dyld_get_image_vmaddr_slide(0));
+    NSLog(@"[KB] loaded");
     pthread_t t;
-    pthread_create(&t, NULL, kb_watch, NULL);
+    pthread_create(&t, NULL, kb_install, NULL);
 }
