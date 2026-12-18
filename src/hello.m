@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
+#import <mach/mach_vm.h>
 #import <mach/vm_region.h>
 #import <pthread.h>
 #import <unistd.h>
@@ -24,7 +25,6 @@ static uintptr_t kb_slide(void) {
 }
 
 static void kb_probe(void) {
-    NSLog(@"[KB] jit_supported=%d", pthread_jit_write_protect_supported_np());
     errno = 0;
     void *a = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     NSLog(@"[KB] probe rw anon -> %p errno=%d", a, errno);
