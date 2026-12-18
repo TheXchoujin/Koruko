@@ -27,14 +27,24 @@ static bool kb_unlock(uintptr_t a) {
     int mr;
 
     kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
-                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
-    NSLog(@"[KB] A vm_protect rwx kr=%d", kr);
+                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    NSLog(@"[KB] A vm_protect rw+copy kr=%d", kr);
+    if (kr == KERN_SUCCESS) return true;
+
+    kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
+                    VM_PROT_READ | VM_PROT_WRITE);
+    NSLog(@"[KB] B vm_protect rw kr=%d", kr);
     if (kr == KERN_SUCCESS) return true;
 
     errno = 0;
-    mr = mprotect((void *)page, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC);
-    NSLog(@"[KB] C mprotect rwx=%d errno=%d", mr, errno);
+    mr = mprotect((void *)page, KB_PAGE, PROT_READ | PROT_WRITE);
+    NSLog(@"[KB] C mprotect rw=%d errno=%d", mr, errno);
     if (mr == 0) return true;
+
+    kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
+                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+    NSLog(@"[KB] D vm_protect rwx kr=%d", kr);
+    if (kr == KERN_SUCCESS) return true;
 
     void *buf = malloc(KB_PAGE);
     if (!buf) return false;
@@ -92,14 +102,17 @@ static void *kb_install(void *arg) {
     orig_trigger = (bool (*)(int, int))t;
 
     *(uint64_t *)(p + 2) = (uint64_t)kb_trigger;
-    sys_icache_invalidate(p + 2, 8);
     p[1] = 0xD61F0200;
-    sys_icache_invalidate(p + 1, 4);
     p[0] = 0x58000050;
-    sys_icache_invalidate(p, 4);
+    sys_icache_invalidate(p, 16);
 
-    NSLog(@"[KB] after=%08x %08x %08x %08x %016llx",
-          p[0], p[1], p[2], p[3], (unsigned long long)*(uint64_t *)(p + 2));
+    bool ok = (p[0] == 0x58000050 && p[1] == 0xD61F0200);
+    NSLog(@"[KB] write_ok=%d after=%08x %08x %08x %08x %016llx",
+          ok, p[0], p[1], p[2], p[3], (unsigned long long)*(uint64_t *)(p + 2));
+
+    kr = vm_protect(mach_task_self(), (vm_address_t)(addr & ~(KB_PAGE - 1)), KB_PAGE, FALSE,
+                    VM_PROT_READ | VM_PROT_EXECUTE);
+    NSLog(@"[KB] restore rx kr=%d", kr);
     return NULL;
 }
 
