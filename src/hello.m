@@ -23,86 +23,41 @@ static uintptr_t kb_slide(void) {
     return 0;
 }
 
+__attribute__((noinline, naked))
+static void kb_jit_prepare(void *addr, size_t len) {
+    __asm__ volatile("mov x16, #1\n brk #0xf00d\n ret");
+}
+
 static bool kb_can_exec(void) {
     uint32_t flags = 0;
     int rc = csops(getpid(), 0, &flags, sizeof(flags));
     bool dbg = (rc == 0) && (flags & 0x10000000);
-
-    errno = 0;
-    void *j = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
-                   MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-    int je = errno;
-    bool jit = (j != MAP_FAILED);
-    if (jit) munmap(j, KB_PAGE);
-
-    bool scratch_rx = false;
-    void *s = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (s != MAP_FAILED) {
-        ((uint32_t *)s)[0] = 0xD65F03C0;
-        errno = 0;
-        int mr = mprotect(s, KB_PAGE, PROT_READ | PROT_EXEC);
-        scratch_rx = (mr == 0);
-        NSLog(@"[KB] scratch rx=%d errno=%d", mr, errno);
-        munmap(s, KB_PAGE);
-    }
-
-    NSLog(@"[KB] gate csops_rc=%d flags=0x%08x debugged=%d map_jit=%d errno=%d scratch_rx=%d",
-          rc, flags, dbg, jit, je, scratch_rx);
-    return dbg || jit;
+    NSLog(@"[KB] gate csops_rc=%d flags=0x%08x debugged=%d", rc, flags, dbg);
+    return dbg;
 }
 
 static bool kb_unlock(uintptr_t a) {
     uintptr_t page = a & ~(KB_PAGE - 1);
-    void *buf = malloc(KB_PAGE);
-    if (!buf) return false;
-    memcpy(buf, (void *)page, KB_PAGE);
-
-    errno = 0;
-    void *r = mmap((void *)page, KB_PAGE, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-    NSLog(@"[KB] A remap rw -> %p errno=%d", r, errno);
-    if (r != MAP_FAILED) {
-        memcpy((void *)page, buf, KB_PAGE);
-        free(buf);
-        sys_icache_invalidate((void *)page, KB_PAGE);
-        return true;
-    }
-    free(buf);
-
-    kern_return_t kr;
-    kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
-                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     NSLog(@"[KB] C vm_protect rw+copy kr=%d", kr);
-    if (kr == KERN_SUCCESS) return true;
-
-    kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
-                    VM_PROT_READ | VM_PROT_WRITE);
-    NSLog(@"[KB] D vm_protect rw kr=%d", kr);
-    if (kr == KERN_SUCCESS) return true;
-
-    kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
-                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
-    NSLog(@"[KB] E vm_protect rwx kr=%d", kr);
-    if (kr == KERN_SUCCESS) return true;
-
-    return false;
+    return kr == KERN_SUCCESS;
 }
 
-static void kb_exec(uintptr_t a) {
+static bool kb_make_exec(uintptr_t a) {
     uintptr_t page = a & ~(KB_PAGE - 1);
-    errno = 0;
-    int mr = mprotect((void *)page, KB_PAGE, PROT_READ | PROT_EXEC);
-    NSLog(@"[KB] X mprotect rx=%d errno=%d", mr, errno);
-    if (mr == 0) return;
-
-    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
-                                  VM_PROT_READ | VM_PROT_EXECUTE);
-    NSLog(@"[KB] Y vm_protect rx kr=%d", kr);
-    if (kr == KERN_SUCCESS) return;
-
-    kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
-                    VM_PROT_READ | VM_PROT_EXECUTE | VM_PROT_COPY);
-    NSLog(@"[KB] Z vm_protect rx+copy kr=%d", kr);
+    for (int i = 0; i < 60; i++) {
+        kb_jit_prepare((void *)page, KB_PAGE);
+        usleep(100000);
+        errno = 0;
+        if (mprotect((void *)page, KB_PAGE, PROT_READ | PROT_EXEC) == 0) {
+            NSLog(@"[KB] exec granted after %d", i + 1);
+            return true;
+        }
+        if ((i % 10) == 0) NSLog(@"[KB] waiting exec, try %d errno=%d", i + 1, errno);
+    }
+    NSLog(@"[KB] exec never granted");
+    return false;
 }
 
 static void *kb_tramp(uintptr_t cont, const uint32_t *orig, int n) {
@@ -131,7 +86,7 @@ static void *kb_install(void *arg) {
     for (int i = 0; i < 600 && !s; i++) { s = kb_slide(); if (!s) usleep(100000); }
     if (!s) { NSLog(@"[KB] no framework"); return NULL; }
 
-    if (!kb_can_exec()) { NSLog(@"[KB] no exec capability - not installing"); return NULL; }
+    if (!kb_can_exec()) { NSLog(@"[KB] not debugged - not installing"); return NULL; }
 
     uintptr_t addr = s + 0x3016334;
     uint32_t *p = (uint32_t *)addr;
@@ -142,9 +97,8 @@ static void *kb_install(void *arg) {
 
     uint32_t saved[4];
     memcpy(saved, p, 16);
-    errno = 0;
     void *t = kb_tramp(addr + 16, saved, 4);
-    NSLog(@"[KB] tramp=%p errno=%d", t, errno);
+    NSLog(@"[KB] tramp=%p", t);
     if (!t) return NULL;
     orig_trigger = (bool (*)(int, int))t;
 
@@ -157,7 +111,7 @@ static void *kb_install(void *arg) {
     NSLog(@"[KB] write_ok=%d after=%08x %08x %08x %08x %016llx",
           ok, p[0], p[1], p[2], p[3], (unsigned long long)*(uint64_t *)(p + 2));
 
-    kb_exec(addr);
+    kb_make_exec(addr);
     NSLog(@"[KB] install complete");
     return NULL;
 }
