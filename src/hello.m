@@ -1,13 +1,11 @@
 #import <Foundation/Foundation.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
-#import <mach/vm_region.h>
 #import <pthread.h>
 #import <unistd.h>
 #import <errno.h>
 #import <sys/mman.h>
 #import <libkern/OSCacheControl.h>
-#import "dobby.h"
 
 #define KB_PAGE 0x4000ULL
 #ifndef MAP_JIT
@@ -23,35 +21,14 @@ static uintptr_t kb_slide(void) {
     return 0;
 }
 
-static void kb_probe(void) {
-    errno = 0;
-    void *a = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    NSLog(@"[KB] probe rw anon -> %p errno=%d", a, errno);
-    errno = 0;
-    void *b = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
-    NSLog(@"[KB] probe rwx anon -> %p errno=%d", b, errno);
-    errno = 0;
-    void *c = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-    NSLog(@"[KB] probe jit anon -> %p errno=%d", c, errno);
-    if (a != MAP_FAILED) munmap(a, KB_PAGE);
-    if (b != MAP_FAILED) munmap(b, KB_PAGE);
-    if (c != MAP_FAILED) munmap(c, KB_PAGE);
-}
-
 static bool kb_unlock(uintptr_t a) {
     uintptr_t page = a & ~(KB_PAGE - 1);
     kern_return_t kr;
     int mr;
-    errno = 0;
 
     kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
                     VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
     NSLog(@"[KB] A vm_protect rwx kr=%d", kr);
-    if (kr == KERN_SUCCESS) return true;
-
-    kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
-                    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY);
-    NSLog(@"[KB] B vm_protect rwx+copy kr=%d", kr);
     if (kr == KERN_SUCCESS) return true;
 
     errno = 0;
@@ -62,27 +39,28 @@ static bool kb_unlock(uintptr_t a) {
     void *buf = malloc(KB_PAGE);
     if (!buf) return false;
     memcpy(buf, (void *)page, KB_PAGE);
-
     errno = 0;
-    void *r = mmap((void *)page, KB_PAGE, PROT_READ | PROT_WRITE,
+    void *r = mmap((void *)page, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
                    MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-    NSLog(@"[KB] E remap rw -> %p errno=%d", r, errno);
-    if (r == MAP_FAILED) {
-        errno = 0;
-        r = mmap((void *)page, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
-                 MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_JIT, -1, 0);
-        NSLog(@"[KB] F remap rwx jit -> %p errno=%d", r, errno);
-    }
+    NSLog(@"[KB] E remap rwx -> %p errno=%d", r, errno);
     if (r == MAP_FAILED) { free(buf); return false; }
-
     memcpy((void *)page, buf, KB_PAGE);
     free(buf);
     sys_icache_invalidate((void *)page, KB_PAGE);
-
-    errno = 0;
-    mr = mprotect((void *)page, KB_PAGE, PROT_READ | PROT_EXEC);
-    NSLog(@"[KB] G mprotect rx=%d errno=%d", mr, errno);
     return true;
+}
+
+static void *kb_tramp(uintptr_t cont, const uint32_t *orig, int n) {
+    uint8_t *t = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
+                      MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (t == MAP_FAILED) return NULL;
+    memcpy(t, orig, n * 4);
+    uint32_t *w = (uint32_t *)(t + n * 4);
+    w[0] = 0x58000050;
+    w[1] = 0xD61F0200;
+    *(uint64_t *)(w + 2) = (uint64_t)cont;
+    sys_icache_invalidate(t, n * 4 + 16);
+    return t;
 }
 
 static bool (*orig_trigger)(int, int);
@@ -98,23 +76,30 @@ static void *kb_install(void *arg) {
     for (int i = 0; i < 600 && !s; i++) { s = kb_slide(); if (!s) usleep(100000); }
     if (!s) { NSLog(@"[KB] no framework"); return NULL; }
 
-    kb_probe();
-
     uintptr_t addr = s + 0x3016334;
-    const uint32_t *p = (const uint32_t *)addr;
+    uint32_t *p = (uint32_t *)addr;
     NSLog(@"[KB] addr=%p before=%08x %08x %08x %08x",
           (void *)addr, p[0], p[1], p[2], p[3]);
 
     if (!kb_unlock(addr)) { NSLog(@"[KB] unlock failed"); return NULL; }
 
-    int r = DobbyHook((void *)addr, (void *)kb_trigger, (void **)&orig_trigger);
-    NSLog(@"[KB] hook rc=%d", r);
-    sys_icache_invalidate((void *)addr, 16);
-
+    uint32_t saved[4];
+    memcpy(saved, p, 16);
     errno = 0;
-    int mr = mprotect((void *)(addr & ~(KB_PAGE - 1)), KB_PAGE, PROT_READ | PROT_EXEC);
-    NSLog(@"[KB] restore=%d errno=%d", mr, errno);
-    NSLog(@"[KB] after=%08x %08x %08x %08x", p[0], p[1], p[2], p[3]);
+    void *t = kb_tramp(addr + 16, saved, 4);
+    NSLog(@"[KB] tramp=%p errno=%d", t, errno);
+    if (!t) return NULL;
+    orig_trigger = (bool (*)(int, int))t;
+
+    *(uint64_t *)(p + 2) = (uint64_t)kb_trigger;
+    sys_icache_invalidate(p + 2, 8);
+    p[1] = 0xD61F0200;
+    sys_icache_invalidate(p + 1, 4);
+    p[0] = 0x58000050;
+    sys_icache_invalidate(p, 4);
+
+    NSLog(@"[KB] after=%08x %08x %08x %08x %016llx",
+          p[0], p[1], p[2], p[3], (unsigned long long)*(uint64_t *)(p + 2));
     return NULL;
 }
 
