@@ -8,9 +8,6 @@
 #import <libkern/OSCacheControl.h>
 
 #define KB_PAGE 0x4000ULL
-#ifndef MAP_JIT
-#define MAP_JIT 0x800
-#endif
 
 static uintptr_t kb_slide(void) {
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -23,41 +20,67 @@ static uintptr_t kb_slide(void) {
 
 static bool kb_unlock(uintptr_t a) {
     uintptr_t page = a & ~(KB_PAGE - 1);
-    kern_return_t kr;
-    int mr;
+    void *buf = malloc(KB_PAGE);
+    if (!buf) return false;
+    memcpy(buf, (void *)page, KB_PAGE);
 
+    errno = 0;
+    void *r = mmap((void *)page, KB_PAGE, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    NSLog(@"[KB] A remap rw -> %p errno=%d", r, errno);
+    if (r != MAP_FAILED) {
+        memcpy((void *)page, buf, KB_PAGE);
+        free(buf);
+        sys_icache_invalidate((void *)page, KB_PAGE);
+        return true;
+    }
+
+    errno = 0;
+    r = mmap((void *)page, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
+             MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    NSLog(@"[KB] B remap rwx -> %p errno=%d", r, errno);
+    if (r != MAP_FAILED) {
+        memcpy((void *)page, buf, KB_PAGE);
+        free(buf);
+        sys_icache_invalidate((void *)page, KB_PAGE);
+        return true;
+    }
+    free(buf);
+
+    kern_return_t kr;
     kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
                     VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    NSLog(@"[KB] A vm_protect rw+copy kr=%d", kr);
+    NSLog(@"[KB] C vm_protect rw+copy kr=%d", kr);
     if (kr == KERN_SUCCESS) return true;
 
     kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
                     VM_PROT_READ | VM_PROT_WRITE);
-    NSLog(@"[KB] B vm_protect rw kr=%d", kr);
+    NSLog(@"[KB] D vm_protect rw kr=%d", kr);
     if (kr == KERN_SUCCESS) return true;
-
-    errno = 0;
-    mr = mprotect((void *)page, KB_PAGE, PROT_READ | PROT_WRITE);
-    NSLog(@"[KB] C mprotect rw=%d errno=%d", mr, errno);
-    if (mr == 0) return true;
 
     kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
                     VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
-    NSLog(@"[KB] D vm_protect rwx kr=%d", kr);
+    NSLog(@"[KB] E vm_protect rwx kr=%d", kr);
     if (kr == KERN_SUCCESS) return true;
 
-    void *buf = malloc(KB_PAGE);
-    if (!buf) return false;
-    memcpy(buf, (void *)page, KB_PAGE);
+    return false;
+}
+
+static void kb_exec(uintptr_t a) {
+    uintptr_t page = a & ~(KB_PAGE - 1);
     errno = 0;
-    void *r = mmap((void *)page, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
-                   MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-    NSLog(@"[KB] E remap rwx -> %p errno=%d", r, errno);
-    if (r == MAP_FAILED) { free(buf); return false; }
-    memcpy((void *)page, buf, KB_PAGE);
-    free(buf);
-    sys_icache_invalidate((void *)page, KB_PAGE);
-    return true;
+    int mr = mprotect((void *)page, KB_PAGE, PROT_READ | PROT_EXEC);
+    NSLog(@"[KB] X mprotect rx=%d errno=%d", mr, errno);
+    if (mr == 0) return;
+
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
+                                  VM_PROT_READ | VM_PROT_EXECUTE);
+    NSLog(@"[KB] Y vm_protect rx kr=%d", kr);
+    if (kr == KERN_SUCCESS) return;
+
+    kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
+                    VM_PROT_READ | VM_PROT_EXECUTE | VM_PROT_COPY);
+    NSLog(@"[KB] Z vm_protect rx+copy kr=%d", kr);
 }
 
 static void *kb_tramp(uintptr_t cont, const uint32_t *orig, int n) {
@@ -83,14 +106,13 @@ static bool kb_trigger(int rate, int start) {
 
 static void *kb_install(void *arg) {
     uintptr_t s = 0;
-    kern_return_t kr;
     for (int i = 0; i < 600 && !s; i++) { s = kb_slide(); if (!s) usleep(100000); }
     if (!s) { NSLog(@"[KB] no framework"); return NULL; }
 
     uintptr_t addr = s + 0x3016334;
     uint32_t *p = (uint32_t *)addr;
-    NSLog(@"[KB] addr=%p before=%08x %08x %08x %08x",
-          (void *)addr, p[0], p[1], p[2], p[3]);
+    NSLog(@"[KB] addr=%p page=%p before=%08x %08x %08x %08x",
+          (void *)addr, (void *)(addr & ~(KB_PAGE - 1)), p[0], p[1], p[2], p[3]);
 
     if (!kb_unlock(addr)) { NSLog(@"[KB] unlock failed"); return NULL; }
 
@@ -111,9 +133,11 @@ static void *kb_install(void *arg) {
     NSLog(@"[KB] write_ok=%d after=%08x %08x %08x %08x %016llx",
           ok, p[0], p[1], p[2], p[3], (unsigned long long)*(uint64_t *)(p + 2));
 
-    kr = vm_protect(mach_task_self(), (vm_address_t)(addr & ~(KB_PAGE - 1)), KB_PAGE, FALSE,
-                    VM_PROT_READ | VM_PROT_EXECUTE);
-    NSLog(@"[KB] restore rx kr=%d", kr);
+    kb_exec(addr);
+
+    NSLog(@"[KB] selftest calling through patched page");
+    bool tr = ((bool (*)(int, int))addr)(50, 1);
+    NSLog(@"[KB] selftest returned %d", tr);
     return NULL;
 }
 
