@@ -8,9 +8,6 @@
 #import <libkern/OSCacheControl.h>
 
 #define KB_PAGE 0x4000ULL
-#ifndef MAP_JIT
-#define MAP_JIT 0x800
-#endif
 
 extern int csops(pid_t, unsigned int, void *, size_t);
 
@@ -24,7 +21,7 @@ static uintptr_t kb_slide(void) {
 }
 
 __attribute__((noinline, naked))
-static void kb_jit_prepare(void *addr, size_t len) {
+static void *kb_jit_prepare(void *addr, size_t len) {
     __asm__ volatile("mov x16, #1\n brk #0xf00d\n ret");
 }
 
@@ -36,27 +33,13 @@ static bool kb_can_exec(void) {
     return dbg;
 }
 
-static bool kb_unlock(uintptr_t a) {
-    uintptr_t page = a & ~(KB_PAGE - 1);
-    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
-                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-    NSLog(@"[KB] C vm_protect rw+copy kr=%d", kr);
-    return kr == KERN_SUCCESS;
-}
-
-static bool kb_make_exec(uintptr_t a) {
-    uintptr_t page = a & ~(KB_PAGE - 1);
-    for (int i = 0; i < 60; i++) {
-        kb_jit_prepare((void *)page, KB_PAGE);
+static bool kb_prepare(uintptr_t page) {
+    for (int i = 0; i < 20; i++) {
+        void *r = kb_jit_prepare((void *)page, KB_PAGE);
+        if (r != NULL) { NSLog(@"[KB] prepared %p after %d", r, i + 1); return true; }
         usleep(100000);
-        errno = 0;
-        if (mprotect((void *)page, KB_PAGE, PROT_READ | PROT_EXEC) == 0) {
-            NSLog(@"[KB] exec granted after %d", i + 1);
-            return true;
-        }
-        if ((i % 10) == 0) NSLog(@"[KB] waiting exec, try %d errno=%d", i + 1, errno);
     }
-    NSLog(@"[KB] exec never granted");
+    NSLog(@"[KB] prepare never succeeded");
     return false;
 }
 
@@ -89,11 +72,17 @@ static void *kb_install(void *arg) {
     if (!kb_can_exec()) { NSLog(@"[KB] not debugged - not installing"); return NULL; }
 
     uintptr_t addr = s + 0x3016334;
+    uintptr_t page = addr & ~(KB_PAGE - 1);
     uint32_t *p = (uint32_t *)addr;
     NSLog(@"[KB] addr=%p before=%08x %08x %08x %08x",
           (void *)addr, p[0], p[1], p[2], p[3]);
 
-    if (!kb_unlock(addr)) { NSLog(@"[KB] unlock failed"); return NULL; }
+    kb_prepare(page);
+
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    NSLog(@"[KB] C vm_protect rw+copy kr=%d", kr);
+    if (kr != KERN_SUCCESS) return NULL;
 
     uint32_t saved[4];
     memcpy(saved, p, 16);
@@ -111,7 +100,8 @@ static void *kb_install(void *arg) {
     NSLog(@"[KB] write_ok=%d after=%08x %08x %08x %08x %016llx",
           ok, p[0], p[1], p[2], p[3], (unsigned long long)*(uint64_t *)(p + 2));
 
-    kb_make_exec(addr);
+    void *again = kb_jit_prepare((void *)page, KB_PAGE);
+    NSLog(@"[KB] reprepare -> %p", again);
     NSLog(@"[KB] install complete");
     return NULL;
 }
