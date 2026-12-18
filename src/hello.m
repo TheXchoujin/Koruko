@@ -29,14 +29,25 @@ static bool kb_can_exec(void) {
     bool dbg = (rc == 0) && (flags & 0x10000000);
 
     errno = 0;
-    void *p = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
+    void *j = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
                    MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-    int e = errno;
-    bool jit = (p != MAP_FAILED);
-    if (jit) munmap(p, KB_PAGE);
+    int je = errno;
+    bool jit = (j != MAP_FAILED);
+    if (jit) munmap(j, KB_PAGE);
 
-    NSLog(@"[KB] gate csops_rc=%d flags=0x%08x debugged=%d map_jit=%d errno=%d",
-          rc, flags, dbg, jit, e);
+    bool scratch_rx = false;
+    void *s = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (s != MAP_FAILED) {
+        ((uint32_t *)s)[0] = 0xD65F03C0;
+        errno = 0;
+        int mr = mprotect(s, KB_PAGE, PROT_READ | PROT_EXEC);
+        scratch_rx = (mr == 0);
+        NSLog(@"[KB] scratch rx=%d errno=%d", mr, errno);
+        munmap(s, KB_PAGE);
+    }
+
+    NSLog(@"[KB] gate csops_rc=%d flags=0x%08x debugged=%d map_jit=%d errno=%d scratch_rx=%d",
+          rc, flags, dbg, jit, je, scratch_rx);
     return dbg || jit;
 }
 
