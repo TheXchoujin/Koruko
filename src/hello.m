@@ -8,6 +8,7 @@
 #import <libkern/OSCacheControl.h>
 
 #define KB_PAGE 0x4000ULL
+#define KB_STUB 24
 
 extern int csops(pid_t, unsigned int, void *, size_t);
 
@@ -51,16 +52,29 @@ static bool kb_can_exec(void) {
     return dbg;
 }
 
+static int kb_rwx(uintptr_t page) {
+    return vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
+                      VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+}
+
+static int kb_rx(uintptr_t page) {
+    return vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
+                      VM_PROT_READ | VM_PROT_EXECUTE);
+}
+
+// stub whose first byte is 0x69, so the debugger's page stamp cannot corrupt it:
+// ldr x9, #12 ; br x9 ; nop ; .quad cont
 static void *kb_tramp(uintptr_t cont, const uint32_t *orig, int n) {
     uint8_t *t = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
                       MAP_PRIVATE | MAP_ANON, -1, 0);
     if (t == MAP_FAILED) return NULL;
     memcpy(t, orig, n * 4);
     uint32_t *w = (uint32_t *)(t + n * 4);
-    w[0] = 0x58000050;
-    w[1] = 0xD61F0200;
-    *(uint64_t *)(w + 2) = (uint64_t)cont;
-    sys_icache_invalidate(t, n * 4 + 16);
+    w[0] = 0x58000069;
+    w[1] = 0xD61F0120;
+    w[2] = 0xD503201F;
+    *(uint64_t *)(w + 3) = (uint64_t)cont;
+    sys_icache_invalidate(t, n * 4 + KB_STUB);
     return t;
 }
 
@@ -88,29 +102,42 @@ static void *kb_install(void *arg) {
     uint32_t saved[4];
     memcpy(saved, p, 16);
 
+    // ---- trampoline: stamp, then take execute ourselves ----
     void *t = kb_tramp(addr + 16, saved, 4);
     if (!t) { NSLog(@"[KB] tramp mmap failed errno=%d", errno); return NULL; }
+    uintptr_t tp = (uintptr_t)t;
+    NSLog(@"[KB] tramp=%p prot0=%d", t, kb_prot(tp));
 
     void *te = kb_jit_prepare(t, KB_PAGE);
-    sys_icache_invalidate(t, KB_PAGE);
-    NSLog(@"[KB] tramp=%p echo=%p prot=%d exec=%d", t, te, kb_prot((uintptr_t)t),
-          kb_executable((uintptr_t)t));
-    if (!kb_executable((uintptr_t)t)) {
+    NSLog(@"[KB] tramp stamp echo=%p prot=%d exec=%d", te, kb_prot(tp), kb_executable(tp));
+
+    int kw = kb_rwx(tp);
+    NSLog(@"[KB] tramp rwx kr=%d prot=%d", kw, kb_prot(tp));
+    int kx = kb_rx(tp);
+    NSLog(@"[KB] tramp rx kr=%d prot=%d exec=%d", kx, kb_prot(tp), kb_executable(tp));
+
+    NSLog(@"[KB] tramp words=%08x %08x %08x %08x %08x %08x",
+          ((uint32_t *)t)[0], ((uint32_t *)t)[1], ((uint32_t *)t)[2],
+          ((uint32_t *)t)[3], ((uint32_t *)t)[4], ((uint32_t *)t)[5]);
+
+    if (!kb_executable(tp)) {
         NSLog(@"[KB] tramp not executable - aborting, target untouched");
         return NULL;
     }
     orig_trigger = (bool (*)(int, int))t;
 
+    // ---- target: anonymous copy, patch, remap over the address ----
     uint8_t *src = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC,
                         MAP_PRIVATE | MAP_ANON, -1, 0);
     if (src == MAP_FAILED) { NSLog(@"[KB] src mmap failed errno=%d", errno); return NULL; }
     memcpy(src, (void *)page, KB_PAGE);
-    NSLog(@"[KB] src=%p copied", src);
+    uint32_t page0 = ((uint32_t *)src)[0];
 
     uint32_t *q = (uint32_t *)(src + (addr - page));
-    *(uint64_t *)(q + 2) = (uint64_t)kb_trigger;
-    q[1] = 0xD61F0200;
-    q[0] = 0x58000050;
+    q[0] = 0x58000069;
+    q[1] = 0xD61F0120;
+    q[2] = 0xD503201F;
+    *(uint64_t *)(q + 3) = (uint64_t)kb_trigger;
 
     vm_address_t dst = (vm_address_t)page;
     vm_prot_t gotp = 0, gotm = 0;
@@ -122,17 +149,22 @@ static void *kb_install(void *arg) {
     if (kr != KERN_SUCCESS) { NSLog(@"[KB] remap failed - page untouched"); return NULL; }
 
     sys_icache_invalidate((void *)page, KB_PAGE);
-    NSLog(@"[KB] after remap prot=%d bytes=%08x %08x %08x", kb_prot(page), p[0], p[1], p[2]);
+    NSLog(@"[KB] after remap prot=%d", kb_prot(page));
 
     void *echo = kb_jit_prepare((void *)page, KB_PAGE);
-    NSLog(@"[KB] target prepare echo=%p prot=%d exec=%d", echo, kb_prot(page), kb_executable(page));
+    NSLog(@"[KB] target stamp echo=%p prot=%d exec=%d", echo, kb_prot(page), kb_executable(page));
 
-    if (!kb_executable(page)) {
-        kern_return_t kx = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
-                                      VM_PROT_READ | VM_PROT_EXECUTE);
-        NSLog(@"[KB] rx fallback kr=%d prot=%d", kx, kb_prot(page));
-    }
+    // undo the stamp on the page's first instruction, through the writable alias
+    ((uint32_t *)src)[0] = page0;
+    sys_icache_invalidate((void *)src, 16);
+    NSLog(@"[KB] page0 restored %08x", page0);
 
+    int kw2 = kb_rwx(page);
+    NSLog(@"[KB] target rwx kr=%d prot=%d", kw2, kb_prot(page));
+    int kx2 = kb_rx(page);
+    NSLog(@"[KB] target rx kr=%d prot=%d exec=%d", kx2, kb_prot(page), kb_executable(page));
+
+    NSLog(@"[KB] at addr=%08x %08x %08x %08x", p[0], p[1], p[2], p[3]);
     NSLog(@"[KB] install complete prot=%d exec=%d", kb_prot(page), kb_executable(page));
     return NULL;
 }
