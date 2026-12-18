@@ -1,0 +1,19 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        run: |
+          mkdir -p out
+          xcrun --sdk iphoneos clang -arch arm64 -dynamiclib \
+            -framework Foundation -framework UIKit \
+            -miphoneos-version-min=15.0 \
+            -o out/libkb.dylib src/hello.m
+          codesign -f -s - out/libkb.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libkb
+          path: out/libkb.dylib
