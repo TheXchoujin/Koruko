@@ -1,7 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
 #import <mach/vm_region.h>
 #import <pthread.h>
 #import <unistd.h>
@@ -59,11 +58,6 @@ static bool kb_unlock(uintptr_t a) {
     mr = mprotect((void *)page, KB_PAGE, PROT_READ | PROT_WRITE | PROT_EXEC);
     NSLog(@"[KB] C mprotect rwx=%d errno=%d", mr, errno);
     if (mr == 0) return true;
-
-    kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)page, KB_PAGE, FALSE,
-                         VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY);
-    NSLog(@"[KB] D mach_vm_protect kr=%d", kr);
-    if (kr == KERN_SUCCESS) return true;
 
     void *buf = malloc(KB_PAGE);
     if (!buf) return false;
