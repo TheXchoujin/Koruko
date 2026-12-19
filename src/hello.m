@@ -15,7 +15,6 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #define KB_PAGE     0x4000ULL
 
 static volatile uint8_t kb_buf[256];
-static volatile uint32_t *kb_paddr = NULL;
 
 static uintptr_t kb_slide(void) {
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -45,20 +44,15 @@ static bool kb_can_exec(void) {
 }
 
 static void *kb_poll(void *arg) {
-    uint32_t ls = 0xFFFFFFFF, lp = 0xFFFFFFFF, le = 0xFFFFFFFF, lb = 0xFFFFFFFF, lq = 0;
+    uint32_t ls = 0xFFFFFFFF, lp = 0xFFFFFFFF, le = 0xFFFFFFFF;
     for (int i = 0; i < 3000; i++) {
-        uint32_t st = 0, pa = 0, er = 0, back = 0, q = 0;
-        memcpy(&st,   (void *)(kb_buf + 0),  4);
-        memcpy(&pa,   (void *)(kb_buf + 12), 4);
-        memcpy(&er,   (void *)(kb_buf + 52), 4);
-        memcpy(&back, (void *)(kb_buf + 24), 4);
-        memcpy(&q,    (void *)(kb_buf + 28), 4);
-        if (st != ls)   { ls = st;   NSLog(@"[KB] z0 status=%u", st); }
-        if (pa != lp)   { lp = pa;   NSLog(@"[KB] patched=%u", pa); }
-        if (er != le)   { le = er;   NSLog(@"[KB] err=%u", er); }
-        if (back != lb) { lb = back; NSLog(@"[KB] rawbytes=%08x", back); }
-        if (q != lq)    { lq = q;    NSLog(@"[KB] stops=%u", q); }
-        if (kb_paddr) NSLog(@"[KB] textword=%08x", *kb_paddr);
+        uint32_t st = 0, pa = 0, er = 0;
+        memcpy(&st, (void *)(kb_buf + 0),  4);
+        memcpy(&pa, (void *)(kb_buf + 12), 4);
+        memcpy(&er, (void *)(kb_buf + 52), 4);
+        if (st != ls) { ls = st; NSLog(@"[KB] z0 status=%u", st); }
+        if (pa != lp) { lp = pa; NSLog(@"[KB] patched=%u", pa); }
+        if (er != le) { le = er; NSLog(@"[KB] err=%u", er); }
         if (i % 25 == 0) NSLog(@"[KB] alive i=%d", i);
         usleep(200000);
     }
@@ -73,82 +67,81 @@ static void *kb_install(void *arg) {
     if (!kb_can_exec()) { NSLog(@"[KB] not debugged - not installing"); return NULL; }
 
     uintptr_t addr = s + KB_TARGET;
-    kb_paddr = (volatile uint32_t *)addr;
     NSLog(@"[KB] target=%p slide=%p", (void *)addr, (void *)s);
 
+    // Blessed-anonymous page for the native hook body (stub). Proven executable
+    // via the earlier selftest; kb_jit_prepare hands it to StikDebug to bless.
     uint8_t *pg = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANON, -1, 0);
     if (pg == MAP_FAILED) { NSLog(@"[KB] mmap failed"); return NULL; }
-    NSLog(@"[KB] mmap ok %p", (void *)pg);
+    kb_jit_prepare(pg, KB_PAGE);
 
+    // The four original entry instructions we are about to overwrite with the
+    // veneer. They get relocated into the stub, so none may be PC-relative
+    // (no adr/adrp/b/bl/cbz/tbz/ldr-literal). o0 = `sub sp,...` is fine; CHECK
+    // o1..o3 in this log line before trusting the hook.
     uint32_t o0 = *(volatile uint32_t *)(addr + 0);
     uint32_t o1 = *(volatile uint32_t *)(addr + 4);
     uint32_t o2 = *(volatile uint32_t *)(addr + 8);
     uint32_t o3 = *(volatile uint32_t *)(addr + 12);
     NSLog(@"[KB] orig=%08x %08x %08x %08x", o0, o1, o2, o3);
 
+    // ---- Build the stub in the blessed page ----
+    // On entry x0 = frame, x7 = modelMatch, x2 = forceGoal (CalShootRate args).
     uint32_t *st = (uint32_t *)pg;
     int i = 0;
-    st[i++] = 0xF9403809;
-    st[i++] = 0xF94030EA;
-    st[i++] = 0xF9400D4A;
-    st[i++] = 0xEB0A013F;
-    st[i++] = 0x54000041;
-    st[i++] = 0x52800022;
-    st[i++] = o0;
+    st[i++] = 0xF9403809;   // ldr  x9,  [x0, #0x70]   frame -> model (shooter)
+    st[i++] = 0xF94030EA;   // ldr  x10, [x7, #0x60]   match -> controlData
+    st[i++] = 0xF9400D4A;   // ldr  x10, [x10, #0x18]  -> controlPlayer (local)
+    st[i++] = 0xEB0A013F;   // cmp  x9, x10
+    st[i++] = 0x54000041;   // b.ne +8                 not mine -> skip force
+    st[i++] = 0x52800022;   // mov  w2, #1             mine -> forceGoal = 1
+    st[i++] = o0;           // relocated original prologue
     st[i++] = o1;
     st[i++] = o2;
     st[i++] = o3;
-    st[i++] = 0x58000050;
-    st[i++] = 0xD61F0200;
+    st[i++] = 0x58000050;   // ldr  x16, #8
+    st[i++] = 0xD61F0200;   // br   x16                -> back into CalShootRate+16
     uint64_t back = (uint64_t)(addr + 16);
     memcpy(&st[i], &back, 8);
-
     sys_icache_invalidate(pg, KB_PAGE);
-    NSLog(@"[KB] prep begin");
-    kb_jit_prepare(pg, KB_PAGE);
-    NSLog(@"[KB] prep done");
 
-    uint32_t v0 = 0x58000050;
-    uint32_t v1 = 0xD61F0200;
+    // ---- Build the 16-byte veneer that will overwrite CalShootRate's entry ----
+    // entry: ldr x16,#8 ; br x16 ; <pg>   -> jumps to the stub (NOT addr+16).
+    uint32_t v0 = 0x58000050;   // ldr x16, #8
+    uint32_t v1 = 0xD61F0200;   // br  x16
+    uint64_t vtarget = (uint64_t)pg;   // <-- the stub, this is the fix
     uint8_t vb[16];
-    memcpy(vb, &v0, 4);
+    memcpy(vb,     &v0, 4);
     memcpy(vb + 4, &v1, 4);
-    memcpy(vb + 8, &back, 8);
+    memcpy(vb + 8, &vtarget, 8);
     char vhex[40];
     for (int k = 0; k < 16; k++) snprintf(vhex + 2 * k, 3, "%02x", vb[k]);
-    NSLog(@"[KB] veneer=%@", [NSString stringWithUTF8String:vhex]);
+
+    NSLog(@"[KB] stub=%p veneer=%s", (void *)pg, vhex);
 
     char js[3000];
     snprintf(js, sizeof js,
-        "let K=0x%llx;let B=0x%llxn;let V='%s';let q=0n;"
-        "function W(o,v){let h=(BigInt(v)&0xFFFFFFFFn).toString(16).padStart(8,'0');"
+        "let K=0x%llx;let B=0x%llxn;let V='%s';"
+        "function W(o,v){let h=(BigInt(v)&0xffffffffn).toString(16).padStart(8,'0');"
         "send_command('M'+(B+BigInt(o)).toString(16)+',4:'+h.match(/../g).reverse().join(''));}"
-        "function HX(s,n){if(!s)return null;let i=s.lastIndexOf(':');let h=(i>=0)?s.substring(i+1):s;"
-        "h=h.replace(/[^0-9a-f]/gi,'');if(h.length<n)return null;return h.substring(h.length-n);}"
-        "function M4(a){let h=HX(send_command('m'+BigInt(a).toString(16)+',4'),8);"
-        "return h?parseInt(h.match(/../g).reverse().join(''),16):0;}"
         "let z=send_command('Z0,'+K.toString(16)+',4');"
         "send_command('M'+B.toString(16)+',1:'+((z&&z.length)?'01':'02'));"
-        "W(24,M4(K));"
         "while(true){"
         "let r=send_command('c');"
         "let tm=/thread:([0-9a-f]+);/.exec(r);let t=tm?tm[1]:null;"
         "let sm=/^T([0-9a-f]{2})/.exec(r);let sig=sm?sm[1]:'05';"
         "let pm=/20:([0-9a-f]{16});/.exec(r);"
         "let pc=pm?parseInt(pm[1].match(/../g).reverse().join(''),16):0;"
-        "q=q+1n;W(28,q);"
-        "if(q%%8n===0n)W(24,M4(K));"
         "if(pc===K){"
         "try{"
         "send_command('z0,'+K.toString(16)+',4');"
         "for(let j=0;j<4;j++){send_command('M'+(K+j*4).toString(16)+',4:'+V.substr(j*8,8));}"
         "W(12,1);"
         "}catch(e){W(52,1);}"
-        "continue;}"
+        "send_command('c');continue;}"
         "let hw=send_command('m'+pc.toString(16)+',4');"
-        "if(hw){let i2=hw.indexOf(':');let h2=(i2>=0)?hw.substring(i2+1):hw;"
-        "if(h2.substring(0,8)==='a0013ed4'){send_command('P20='+(pc+4).toString(16).padStart(16,'0'));continue;}}"
+        "if(hw){let i2=hw.indexOf(':');let h2=(i2>=0)?hw.substring(i2+1):hw;if(h2.substring(0,8)==='a0013ed4'){send_command('P20='+(pc+4).toString(16).padStart(16,'0'));continue;}}"
         "send_command('vCont;C'+sig+':'+(t||'1'));"
         "}",
         (unsigned long long)addr, (unsigned long long)(uintptr_t)kb_buf, vhex);
