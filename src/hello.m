@@ -75,4 +75,65 @@ static void *kb_poll(void *arg) {
 
 static void *kb_install(void *arg) {
     uintptr_t s = 0;
-    for (int i = 0; i < 600 && !s; i++) { s = kb_slide(); if (!s) usleep(100000
+    for (int i = 0; i < 600 && !s; i++) { s = kb_slide(); if (!s) usleep(100000); }
+    if (!s) { NSLog(@"[KB] no framework"); return NULL; }
+
+    if (!kb_can_exec()) { NSLog(@"[KB] not debugged - not installing"); return NULL; }
+
+    uintptr_t addr = s + KB_TARGET;
+    uintptr_t ctrl = (addr & ~(KB_PAGE - 1)) + KB_CTRL_OFF;
+    NSLog(@"[KB] target=%p ctrl=%p slide=%p", (void *)addr, (void *)ctrl, (void *)s);
+
+    char js[4600];
+    snprintf(js, sizeof js,
+        "let K=0x%llx;let C=0x%llx;let B=0x%llxn;let n=0n;let q=0n;let k2=0n;"
+        "function L(v){v=BigInt(v);let s='';for(let i=0;i<4;i++){s+=((v>>BigInt(8*i))&255n).toString(16).padStart(2,'0');}return s;}"
+        "function W(o,v){send_command('M'+(B+BigInt(o)).toString(16)+',4:'+L(v));}"
+        "function R(r,nm){let m=new RegExp(nm+':([0-9a-f]{16});').exec(r);return m?parseInt(m[1].match(/../g).reverse().join(''),16):0;}"
+        "function HX(s,n){if(!s)return null;let i=s.lastIndexOf(':');let h=(i>=0)?s.substring(i+1):s;h=h.replace(/[^0-9a-f]/gi,'');if(h.length<n)return null;return h.substring(h.length-n);}"
+        "function M4(a){let h=HX(send_command('m'+BigInt(a).toString(16)+',4'),8);return h?parseInt(h.match(/../g).reverse().join(''),16):0;}"
+        "function Z(a){send_command('z0,'+BigInt(a).toString(16)+',4');}"
+        "function A(a){send_command('Z0,'+BigInt(a).toString(16)+',4');}"
+        "let z=send_command('Z0,'+K.toString(16)+',4');"
+        "send_command('M'+B.toString(16)+',1:'+((z&&z.length)?'01':'02'));"
+        "send_command('Z0,'+C.toString(16)+',4');"
+        "W(24,M4(K));"
+        "while(true){"
+        "let r=send_command('c');"
+        "let tm=/thread:([0-9a-f]+);/.exec(r);let t=tm?tm[1]:null;"
+        "let sm=/^T([0-9a-f]{2})/.exec(r);let sig=sm?sm[1]:'05';"
+        "let pm=/20:([0-9a-f]{16});/.exec(r);"
+        "let pc=pm?parseInt(pm[1].match(/../g).reverse().join(''),16):0;"
+        "q=q+1n;W(28,q);W(32,pc);"
+        "if(q%%64n===0n)W(24,M4(K));"
+        "if(pc===K){"
+        "n=n+1n;W(4,n);"
+        "try{"
+        "let st=R(r,'01');let wf=R(r,'02');let rx0=R(r,'00');let rx6=R(r,'06');"
+        "W(8,st);W(44,wf);W(16,rx0);W(20,rx6);"
+        "W(60,r.indexOf('00:'));W(64,r.indexOf('06:'));"
+        "send_command('P02=0100000000000000');"
+        "}catch(e){W(52,1);}"
+        "Z(K);if(t){send_command('vCont;s:'+t);}else{send_command('vCont;s');}A(K);continue;}"
+        "if(pc===C){k2=k2+1n;W(40,k2);W(36,2);Z(C);if(t){send_command('vCont;s:'+t);}else{send_command('vCont;s');}A(C);continue;}"
+        "let hw=send_command('m'+pc.toString(16)+',4');"
+        "if(hw){let i2=hw.indexOf(':');let h2=(i2>=0)?hw.substring(i2+1):hw;if(h2.substring(0,8)==='a0013ed4'){send_command('P20='+(pc+4).toString(16).padStart(16,'0'));continue;}}"
+        "send_command('vCont;C'+sig+':'+(t||'1'));"
+        "}",
+        (unsigned long long)addr, (unsigned long long)ctrl, (unsigned long long)(uintptr_t)kb_buf);
+
+    NSLog(@"[KB] script len=%zu", strlen(js));
+
+    pthread_t p;
+    pthread_create(&p, NULL, kb_poll, NULL);
+
+    kb_send_script(js, strlen(js));
+    return NULL;
+}
+
+__attribute__((constructor))
+static void kb_init(void) {
+    NSLog(@"[KB] loaded");
+    pthread_t t;
+    pthread_create(&t, NULL, kb_install, NULL);
+}
