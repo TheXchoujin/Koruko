@@ -102,7 +102,7 @@ static void *kb_install(void *arg) {
         "let tm=/thread:([0-9a-f]+);/.exec(r);let t=tm?tm[1]:null;"
         "let pm=/20:([0-9a-f]{16});/.exec(r);"
         "let pc=pm?parseInt(pm[1].match(/../g).reverse().join(''),16):null;"
-        "if(pc!==null)W(28,(pc%4294967296));"
+        "if(pc!==null)W(28,(pc%%4294967296));"
         "if(pc!==null&&BigInt(pc)===K){"
         "W(32,1);n=n+1n;W(4,n);"
         "let rv=R(r,'00');W(8,BigInt(rv===null?0:rv));"
