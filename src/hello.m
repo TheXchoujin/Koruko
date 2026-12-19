@@ -7,7 +7,7 @@
 
 extern int csops(pid_t, unsigned int, void *, size_t);
 
-static uint8_t kb_buf[80] __attribute__((aligned(16)));
+static uint8_t kb_buf[192] __attribute__((aligned(16)));
 static volatile uint32_t *kb_paddr = NULL;
 static volatile uint32_t *kb_pctrl = NULL;
 
@@ -35,9 +35,10 @@ static bool kb_can_exec(void) {
 
 static void *kb_poll(void *arg) {
     uint32_t lc = 0, ls = 0xFFFFFFFF, lb = 0xFFFFFFFF;
-    uint32_t lq = 0, lw = 0, lp = 0, lk2 = 0, lok = 0xFFFFFFFF;
+    uint32_t lq = 0, lw = 0, lp = 0, lk2 = 0, llr = 0;
+    uint32_t lcnt[12] = {0};
     for (int i = 0; i < 2400; i++) {
-        uint32_t c = 0, st = 0, back = 0, q = 0, w = 0, pc = 0, k2 = 0, ok = 0;
+        uint32_t c = 0, st = 0, back = 0, q = 0, w = 0, pc = 0, k2 = 0, lr = 0;
         memcpy(&c, kb_buf + 4, 4);
         memcpy(&st, kb_buf, 4);
         memcpy(&back, kb_buf + 20, 4);
@@ -45,20 +46,29 @@ static void *kb_poll(void *arg) {
         memcpy(&w, kb_buf + 32, 4);
         memcpy(&pc, kb_buf + 28, 4);
         memcpy(&k2, kb_buf + 36, 4);
-        memcpy(&ok, kb_buf + 44, 4);
+        memcpy(&lr, kb_buf + 44, 4);
         if (st != ls)   { ls = st;   NSLog(@"[KB] z0 status=%u", st); }
         if (back != lb) { lb = back; NSLog(@"[KB] readback=%08x", back); }
         if (q != lq)    { lq = q;    NSLog(@"[KB] stops=%u", q); }
         if (w != lw)    { lw = w;    NSLog(@"[KB] which=%u", w); }
         if (pc != lp)   { lp = pc;   NSLog(@"[KB] lastpc=%08x", pc); }
         if (k2 != lk2)  { lk2 = k2;  NSLog(@"[KB] ctrl hits=%u", k2); }
-        if (ok != lok)  { lok = ok;  NSLog(@"[KB] planted=%u", ok); }
+        if (lr != llr)  { llr = lr;  NSLog(@"[KB] lastlr=%08x", lr); }
         if (c != lc) {
             lc = c;
             uint32_t r = 0, s2 = 0;
             memcpy(&r, kb_buf + 8, 4);
             memcpy(&s2, kb_buf + 12, 4);
             NSLog(@"[KB] hit #%u rate=%d start=%d", c, (int)r, (int)s2);
+        }
+        for (int k = 0; k < 12; k++) {
+            uint32_t v = 0, n = 0;
+            memcpy(&v, kb_buf + 48 + k * 8, 4);
+            memcpy(&n, kb_buf + 52 + k * 8, 4);
+            if (n != lcnt[k] && n) {
+                lcnt[k] = n;
+                NSLog(@"[KB] lr%d=%08x n=%u", k, v, n);
+            }
         }
         if (i == 3 || i == 10 || i == 40) {
             NSLog(@"[KB] rawbytes target=%08x ctrl=%08x",
@@ -81,30 +91,13 @@ static void *kb_install(void *arg) {
     uintptr_t ctrl = page + 0x35ec;
     kb_paddr = (volatile uint32_t *)addr;
     kb_pctrl = (volatile uint32_t *)ctrl;
-    NSLog(@"[KB] target=%p ctrl=%p slide=%p", (void *)addr, (void *)ctrl, (void *)s);
+    NSLog(@"[KB] target=%p ctrl=%p slide=%p lowslide=%08x",
+          (void *)addr, (void *)ctrl, (void *)s, (uint32_t)(s & 0xFFFFFFFF));
 
-    static char list[7000];
-    size_t lp = 0;
-    int count = 0;
-    const uint32_t *pg = (const uint32_t *)page;
-    for (uint32_t off = 0; off < 0x4000 && count < 400; off += 4) {
-        uint32_t w = pg[off / 4];
-        uint32_t prev = off ? pg[off / 4 - 1] : 0xD65F03C0;
-        bool pro = ((w & 0xFFC00000) == 0xA9800000) ||
-                   ((w & 0xFFC003FF) == 0xD10003FF) ||
-                   ((w & 0xFFC00000) == 0xA9000000);
-        bool sep = (prev == 0xD65F03C0) || (prev == 0xD503201F) || (prev == 0);
-        if (pro && sep && off != 0x2334 && off != 0x35EC) {
-            lp += snprintf(list + lp, sizeof(list) - lp, "0x%llxn,",
-                           (unsigned long long)(page + off));
-            count++;
-        }
-    }
-    NSLog(@"[KB] candidates=%d", count);
-
-    static char js[11000];
+    static char js[3400];
     snprintf(js, sizeof js,
         "let K=0x%llxn;let K2=0x%llxn;let B=0x%llxn;let n=0n;let q=0n;let k2=0n;"
+        "let seen={};let next=0;let cnt=[];"
         "function L(v){let s='';for(let i=0;i<4;i++){s+=((v>>BigInt(8*i))&255n)"
         ".toString(16).padStart(2,'0');}return s;}"
         "function W(o,v){v=BigInt(v);send_command('M'+(B+BigInt(o)).toString(16)+',4:'+L(v));}"
@@ -114,10 +107,6 @@ static void *kb_install(void *arg) {
         "send_command('M'+B.toString(16)+',1:'+((z&&z.length)?'01':'02'));"
         "let z2=send_command('Z0,'+K2.toString(16)+',4');"
         "send_command('M'+(B+40n).toString(16)+',1:'+((z2&&z2.length)?'01':'02'));"
-        "let S=new Set([%s]);"
-        "let ok=0n;S.forEach(a=>{let r=send_command('Z0,'+a.toString(16)+',4');"
-        "if(r&&r.length)ok=ok+1n;});"
-        "W(44,ok);"
         "while(true){"
         "let r=send_command('c');"
         "q=q+1n;W(24,q);"
@@ -129,6 +118,14 @@ static void *kb_install(void *arg) {
         "W(32,1);n=n+1n;W(4,n);"
         "let rv=R(r,'00');W(8,BigInt(rv===null?0:rv));"
         "let sv=R(r,'01');W(12,BigInt(sv===null?0:sv));"
+        "let lh=send_command('p1e');"
+        "let lv=lh?parseInt(lh.match(/../g).reverse().join(''),16):0;"
+        "W(44,lv);"
+        "let key=String(lv);"
+        "if(seen[key]===undefined&&next<12){let i2=next;next=next+1;seen[key]=i2;"
+        "cnt[i2]=1n;W(48+i2*8,lv);W(52+i2*8,1);}"
+        "else if(seen[key]!==undefined){let i2=seen[key];cnt[i2]=cnt[i2]+1n;"
+        "W(52+i2*8,cnt[i2]);}"
         "send_command('z0,'+K.toString(16)+',4');"
         "send_command('vCont;s:'+t);"
         "send_command('Z0,'+K.toString(16)+',4');"
@@ -139,13 +136,6 @@ static void *kb_install(void *arg) {
         "send_command('vCont;s:'+t);"
         "send_command('Z0,'+K2.toString(16)+',4');"
         "continue;}"
-        "if(pc!==null&&S.has(BigInt(pc))){"
-        "W(32,3);"
-        "let a=BigInt(pc);"
-        "send_command('z0,'+a.toString(16)+',4');"
-        "send_command('vCont;s:'+t);"
-        "send_command('Z0,'+a.toString(16)+',4');"
-        "continue;}"
         "if(pc!==null){let ii=send_command('m'+pc.toString(16)+',4');"
         "let v=0;for(let i=0;i<4;i++){v|=parseInt(ii.substr(i*2,2),16)<<(8*i);}"
         "if(((v>>>5)&0xFFFF)===0xf00d){"
@@ -153,7 +143,7 @@ static void *kb_install(void *arg) {
         "let s2=/^T([0-9a-f]{2})/.exec(r);if(s2&&t)send_command('vCont;S'+s2[1]+':'+t);"
         "}",
         (unsigned long long)addr, (unsigned long long)ctrl,
-        (unsigned long long)(uintptr_t)kb_buf, list);
+        (unsigned long long)(uintptr_t)kb_buf);
 
     NSLog(@"[KB] script len=%zu", strlen(js));
 
