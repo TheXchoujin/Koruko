@@ -1,14 +1,18 @@
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
-#import <mach/mach.h>
-#import <pthread.h>
-#import <unistd.h>
-#import <string.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <string.h>
+#include <stdbool.h>
 
-extern int csops(pid_t, unsigned int, void *, size_t);
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
-static uint8_t kb_buf[64] __attribute__((aligned(16)));
-static volatile uint32_t *kb_paddr = NULL;
+#define KB_TARGET   0x2DEE63CULL
+#define KB_CTRL_OFF 0x35ECULL
+#define KB_PAGE     0x4000ULL
+
+static volatile uint8_t kb_buf[256];
 
 static uintptr_t kb_slide(void) {
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -34,23 +38,27 @@ static bool kb_can_exec(void) {
 
 static void *kb_poll(void *arg) {
     uint32_t lc = 0, ls = 0xFFFFFFFF, lb = 0xFFFFFFFF, lw = 0, lq = 0;
-    for (int i = 0; i < 2400; i++) {
-        uint32_t c = 0, st = 0, back = 0, q = 0, w = 0;
-        memcpy(&c, kb_buf + 4, 4);
-        memcpy(&st, kb_buf, 4);
-        memcpy(&back, kb_buf + 20, 4);
-        memcpy(&q, kb_buf + 24, 4);
-        memcpy(&w, kb_buf + 32, 4);
+    uint32_t lmi = 0xFFFFFFFF, lk2 = 0;
+    for (int i = 0; i < 3000; i++) {
+        uint32_t c = 0, st = 0, back = 0, q = 0, w = 0, mi = 0, mp = 0, cp = 0, k2 = 0, t1 = 0;
+        memcpy(&c,    (void *)(kb_buf + 4),  4);
+        memcpy(&st,   (void *)(kb_buf + 0),  4);
+        memcpy(&back, (void *)(kb_buf + 24), 4);
+        memcpy(&q,    (void *)(kb_buf + 28), 4);
+        memcpy(&w,    (void *)(kb_buf + 36), 4);
+        memcpy(&mi,   (void *)(kb_buf + 12), 4);
+        memcpy(&mp,   (void *)(kb_buf + 16), 4);
+        memcpy(&cp,   (void *)(kb_buf + 20), 4);
+        memcpy(&k2,   (void *)(kb_buf + 40), 4);
+        memcpy(&t1,   (void *)(kb_buf + 8),  4);
         if (st != ls)   { ls = st;   NSLog(@"[KB] z0 status=%u", st); }
         if (back != lb) { lb = back; NSLog(@"[KB] rawbytes=%08x", back); }
         if (q != lq)    { lq = q;    NSLog(@"[KB] stops=%u", q); }
         if (w != lw)    { lw = w;    NSLog(@"[KB] which=%u", w); }
+        if (k2 != lk2)  { lk2 = k2;  NSLog(@"[KB] ctrl hits=%u", k2); }
         if (c != lc) {
             lc = c;
-            uint32_t t1 = 0, f1 = 0;
-            memcpy(&t1, kb_buf + 8, 4);
-            memcpy(&f1, kb_buf + 12, 4);
-            NSLog(@"[KB] hit #%u shootType=%d wasForce=%d", c, (int)t1, (int)f1);
+            NSLog(@"[KB] hit #%u shootType=%d mine=%d mp=%08x cp=%08x", c, (int)t1, (int)mi, mp, cp);
         }
         usleep(200000);
     }
@@ -64,51 +72,48 @@ static void *kb_install(void *arg) {
 
     if (!kb_can_exec()) { NSLog(@"[KB] not debugged - not installing"); return NULL; }
 
-    uintptr_t addr = s + 0x2DEE63C;
-    kb_paddr = (volatile uint32_t *)addr;
-    NSLog(@"[KB] target=%p slide=%p", (void *)addr, (void *)s);
+    uintptr_t addr = s + KB_TARGET;
+    uintptr_t ctrl = (addr & ~(KB_PAGE - 1)) + KB_CTRL_OFF;
+    NSLog(@"[KB] target=%p ctrl=%p slide=%p", (void *)addr, (void *)ctrl, (void *)s);
 
-    char js[2200];
+    char js[4096];
     snprintf(js, sizeof js,
-        "let K=0x%llxn;let B=0x%llxn;let n=0n;let q=0n;"
-        "function L(v){let s='';for(let i=0;i<4;i++){s+=((v>>BigInt(8*i))&255n)"
-        ".toString(16).padStart(2,'0');}return s;}"
-        "function W(o,v){v=BigInt(v);send_command('M'+(B+BigInt(o)).toString(16)+',4:'+L(v));}"
-        "function R(r,nm){let m=new RegExp(nm+':([0-9a-f]{16});').exec(r);"
-        "return m?parseInt(m[1].match(/../g).reverse().join(''),16):null;}"
+        "let K=0x%llx;let C=0x%llx;let B=0x%llxn;let n=0n;let q=0n;let k2=0n;"
+        "function L(v){v=BigInt(v);let s='';for(let i=0;i<4;i++){s+=((v>>BigInt(8*i))&255n).toString(16).padStart(2,'0');}return s;}"
+        "function W(o,v){send_command('M'+(B+BigInt(o)).toString(16)+',4:'+L(v));}"
+        "function R(r,nm){let m=new RegExp(nm+':([0-9a-f]{16});').exec(r);return m?parseInt(m[1].match(/../g).reverse().join(''),16):0;}"
+        "function M(a){let s=send_command('m'+BigInt(a).toString(16)+',8');if(!s)return 0;let i=s.indexOf(':');if(i<0)return 0;let h=s.substring(i+1);if(h.length<16)return 0;return parseInt(h.match(/../g).reverse().join(''),16);}"
+        "function M4(a){let s=send_command('m'+BigInt(a).toString(16)+',4');if(!s)return 0;let i=s.indexOf(':');if(i<0)return 0;return parseInt(s.substring(i+1,i+9).match(/../g).reverse().join(''),16);}"
+        "function Z(a){send_command('z0,'+BigInt(a).toString(16)+',4');}"
+        "function A(a){send_command('Z0,'+BigInt(a).toString(16)+',4');}"
         "let z=send_command('Z0,'+K.toString(16)+',4');"
         "send_command('M'+B.toString(16)+',1:'+((z&&z.length)?'01':'02'));"
-        "let ins=send_command('m'+K.toString(16)+',4');"
-        "let u=0;for(let i=0;i<4;i++){u|=parseInt(ins.substr(i*2,2),16)<<(8*i);}"
-        "W(20,u>>>0);"
+        "send_command('Z0,'+C.toString(16)+',4');"
+        "W(24,M4(K));"
         "while(true){"
         "let r=send_command('c');"
-        "q=q+1n;W(24,q);"
         "let tm=/thread:([0-9a-f]+);/.exec(r);let t=tm?tm[1]:null;"
         "let pm=/20:([0-9a-f]{16});/.exec(r);"
-        "let pc=pm?parseInt(pm[1].match(/../g).reverse().join(''),16):null;"
-        "if(pc!==null&&BigInt(pc)===K){"
-        "W(32,1);n=n+1n;W(4,n);"
-        "let tv=R(r,'01');W(8,BigInt(tv===null?0:tv));"
-        "let fv=R(r,'02');W(12,BigInt(fv===null?0:fv));"
-        "send_command('P02=0100000000000000;thread:'+t+';');"
-        "send_command('z0,'+K.toString(16)+',4');"
-        "send_command('vCont;s:'+t);"
-        "send_command('Z0,'+K.toString(16)+',4');"
-        "continue;}"
-        "if(pc!==null){let ii=send_command('m'+pc.toString(16)+',4');"
-        "let v=0;for(let i=0;i<4;i++){v|=parseInt(ii.substr(i*2,2),16)<<(8*i);}"
-        "if(((v>>>5)&0xFFFF)===0xf00d){"
-        "send_command('P20='+L(BigInt(pc+4))+';thread:'+t+';');continue;}}"
-        "let s2=/^T([0-9a-f]{2})/.exec(r);if(s2&&t)send_command('vCont;S'+s2[1]+':'+t);"
+        "let pc=pm?parseInt(pm[1].match(/../g).reverse().join(''),16):0;"
+        "q=q+1n;W(28,q);W(32,pc);"
+        "if(pc===K){"
+        "let st=R(r,'01');let wf=R(r,'02');n=n+1n;"
+        "let mp=M(x0+0x70n);let cd=M(x6+0x60n);let cp=cd?M(BigInt(cd)+0x18n):0;"
+        "let mine=(mp&&cp&&mp===cp)?1:0;"
+        "W(4,n);W(8,st);W(12,mine);W(16,mp);W(20,cp);"
+        "if(mine){send_command('P02=0200000000000000');}"
+        "Z(K);if(t){send_command('vCont;s:'+t);}else{send_command('vCont;s');}A(K);continue;}"
+        "if(pc===C){k2=k2+1n;W(40,k2);W(36,2);Z(C);if(t){send_command('vCont;s:'+t);}else{send_command('vCont;s');}A(C);continue;}"
+        "let hw=send_command('m'+pc.toString(16)+',4');"
+        "if(hw){let i2=hw.indexOf(':');if(i2>=0){let h=hw.substring(i2+1);if(h.substring(0,8)==='a0013ed4'){send_command('P20='+(pc+4).toString(16).padStart(16,'0'));continue;}}}"
+        "send_command('vCont;C05:'+(t||'1'));"
         "}",
-        (unsigned long long)addr, (unsigned long long)(uintptr_t)kb_buf);
+        (unsigned long long)addr, (unsigned long long)ctrl, (unsigned long long)(uintptr_t)kb_buf);
 
     NSLog(@"[KB] script len=%zu", strlen(js));
 
-    pthread_t pt;
-    pthread_create(&pt, NULL, kb_poll, NULL);
-    usleep(100000);
+    pthread_t p;
+    pthread_create(&p, NULL, kb_poll, NULL);
 
     kb_send_script(js, strlen(js));
     return NULL;
