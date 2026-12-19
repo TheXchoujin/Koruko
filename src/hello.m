@@ -35,9 +35,9 @@ static bool kb_can_exec(void) {
 
 static void *kb_poll(void *arg) {
     uint32_t lc = 0, ls = 0xFFFFFFFF, lb = 0xFFFFFFFF;
-    uint32_t lq = 0, lw = 0, lp = 0, lk2 = 0;
+    uint32_t lq = 0, lw = 0, lp = 0, lk2 = 0, lok = 0xFFFFFFFF;
     for (int i = 0; i < 2400; i++) {
-        uint32_t c = 0, st = 0, back = 0, q = 0, w = 0, pc = 0, k2 = 0;
+        uint32_t c = 0, st = 0, back = 0, q = 0, w = 0, pc = 0, k2 = 0, ok = 0;
         memcpy(&c, kb_buf + 4, 4);
         memcpy(&st, kb_buf, 4);
         memcpy(&back, kb_buf + 20, 4);
@@ -45,12 +45,14 @@ static void *kb_poll(void *arg) {
         memcpy(&w, kb_buf + 32, 4);
         memcpy(&pc, kb_buf + 28, 4);
         memcpy(&k2, kb_buf + 36, 4);
+        memcpy(&ok, kb_buf + 44, 4);
         if (st != ls)   { ls = st;   NSLog(@"[KB] z0 status=%u", st); }
         if (back != lb) { lb = back; NSLog(@"[KB] readback=%08x", back); }
         if (q != lq)    { lq = q;    NSLog(@"[KB] stops=%u", q); }
         if (w != lw)    { lw = w;    NSLog(@"[KB] which=%u", w); }
         if (pc != lp)   { lp = pc;   NSLog(@"[KB] lastpc=%08x", pc); }
         if (k2 != lk2)  { lk2 = k2;  NSLog(@"[KB] ctrl hits=%u", k2); }
+        if (ok != lok)  { lok = ok;  NSLog(@"[KB] planted=%u", ok); }
         if (c != lc) {
             lc = c;
             uint32_t r = 0, s2 = 0;
@@ -90,8 +92,7 @@ static void *kb_install(void *arg) {
         uint32_t prev = off ? pg[off / 4 - 1] : 0xD65F03C0;
         bool pro = ((w & 0xFFC00000) == 0xA9800000) ||
                    ((w & 0xFFC003FF) == 0xD10003FF) ||
-                   ((w & 0xFFC003FF) == 0xD10083FF) ||
-                   ((w & 0xFFFFFC1F) == 0xA9BF7BFD);
+                   ((w & 0xFFC00000) == 0xA9000000);
         bool sep = (prev == 0xD65F03C0) || (prev == 0xD503201F) || (prev == 0);
         if (pro && sep && off != 0x2334 && off != 0x35EC) {
             lp += snprintf(list + lp, sizeof(list) - lp, "0x%llxn,",
