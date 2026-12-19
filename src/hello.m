@@ -1,14 +1,18 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
+#import <sys/mman.h>
+#import <libkern/OSCacheControl.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <string.h>
+#include <stdio.h>
 #include <stdbool.h>
 
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 #define KB_TARGET   0x2DEE63CULL
+#define KB_PAGE     0x4000ULL
 
 static volatile uint8_t kb_buf[256];
 
@@ -19,6 +23,11 @@ static uintptr_t kb_slide(void) {
             return (uintptr_t)_dyld_get_image_vmaddr_slide(i);
     }
     return 0;
+}
+
+__attribute__((noinline, naked))
+static void kb_jit_prepare(void *p, size_t n) {
+    __asm__ volatile("mov x16, #1\n brk #0xf00d\n ret");
 }
 
 __attribute__((noinline, naked))
@@ -35,21 +44,16 @@ static bool kb_can_exec(void) {
 }
 
 static void *kb_poll(void *arg) {
-    uint32_t lc = 0, ls = 0xFFFFFFFF, le = 0xFFFFFFFF, lm = 0xFFFFFFFF;
+    uint32_t ls = 0xFFFFFFFF, lp = 0xFFFFFFFF, le = 0xFFFFFFFF;
     for (int i = 0; i < 3000; i++) {
-        uint32_t c = 0, st = 0, er = 0, mi = 0;
-        memcpy(&c,  (void *)(kb_buf + 4),  4);
+        uint32_t st = 0, pa = 0, er = 0;
         memcpy(&st, (void *)(kb_buf + 0),  4);
+        memcpy(&pa, (void *)(kb_buf + 12), 4);
         memcpy(&er, (void *)(kb_buf + 52), 4);
-        memcpy(&mi, (void *)(kb_buf + 12), 4);
-        if (st != ls)   { ls = st;   NSLog(@"[KB] z0 status=%u", st); }
-        if (er != le)   { le = er;   NSLog(@"[KB] handler err=%u", er); }
-        if (mi != lm)   { lm = mi;   NSLog(@"[KB] mine=%u", mi); }
-        if (c != lc) {
-            lc = c;
-            NSLog(@"[KB] hit #%u mine=%d", c, (int)mi);
-        }
-        if (i % 25 == 0) NSLog(@"[KB] alive i=%d hits=%u", i, c);
+        if (st != ls) { ls = st; NSLog(@"[KB] z0 status=%u", st); }
+        if (pa != lp) { lp = pa; NSLog(@"[KB] patched=%u", pa); }
+        if (er != le) { le = er; NSLog(@"[KB] err=%u", er); }
+        if (i % 25 == 0) NSLog(@"[KB] alive i=%d", i);
         usleep(200000);
     }
     return NULL;
@@ -65,16 +69,52 @@ static void *kb_install(void *arg) {
     uintptr_t addr = s + KB_TARGET;
     NSLog(@"[KB] target=%p slide=%p", (void *)addr, (void *)s);
 
-    char js[4200];
+    uint8_t *pg = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (pg == MAP_FAILED) { NSLog(@"[KB] mmap failed"); return NULL; }
+
+    uint32_t o0 = *(volatile uint32_t *)(addr + 0);
+    uint32_t o1 = *(volatile uint32_t *)(addr + 4);
+    uint32_t o2 = *(volatile uint32_t *)(addr + 8);
+    uint32_t o3 = *(volatile uint32_t *)(addr + 12);
+    NSLog(@"[KB] orig=%08x %08x %08x %08x", o0, o1, o2, o3);
+
+    uint32_t *st = (uint32_t *)pg;
+    int i = 0;
+    st[i++] = 0xF9403809;   // ldr  x9,  [x0, #0x70]   frame->model
+    st[i++] = 0xF94030EA;   // ldr  x10, [x7, #0x60]   match->controlData
+    st[i++] = 0xF9400D4A;   // ldr  x10, [x10, #0x18]  ->controlPlayer
+    st[i++] = 0xEB0A013F;   // cmp  x9, x10
+    st[i++] = 0x54000041;   // b.ne +8
+    st[i++] = 0x52800022;   // mov  w2, #1
+    st[i++] = o0;
+    st[i++] = o1;
+    st[i++] = o2;
+    st[i++] = o3;
+    st[i++] = 0x58000050;   // ldr  x16, #8
+    st[i++] = 0xD61F0200;   // br   x16
+    uint64_t back = (uint64_t)(addr + 16);
+    memcpy(&st[i], &back, 8);
+
+    sys_icache_invalidate(pg, KB_PAGE);
+    kb_jit_prepare(pg, KB_PAGE);
+
+    uint32_t v0 = 0x58000050;
+    uint32_t v1 = 0xD61F0200;
+    uint8_t vb[16];
+    memcpy(vb, &v0, 4);
+    memcpy(vb + 4, &v1, 4);
+    memcpy(vb + 8, &back, 8);
+    char vhex[40];
+    for (int k = 0; k < 16; k++) snprintf(vhex + 2 * k, 3, "%02x", vb[k]);
+
+    NSLog(@"[KB] stub=%p veneer=%s", (void *)pg, vhex);
+
+    char js[3000];
     snprintf(js, sizeof js,
-        "let K=0x%llx;let B=0x%llxn;let n=0n;let cdv=0n;let lx7=0n;"
-        "function L(v){v=BigInt(v);let s='';for(let i=0;i<4;i++){s+=((v>>BigInt(8*i))&255n).toString(16).padStart(2,'0');}return s;}"
-        "function W(o,v){send_command('M'+(B+BigInt(o)).toString(16)+',4:'+L(v));}"
-        "function R(r,nm){let m=new RegExp(nm+':([0-9a-f]{16});').exec(r);return m?parseInt(m[1].match(/../g).reverse().join(''),16):0;}"
-        "function HX(s,n){if(!s)return null;let i=s.lastIndexOf(':');let h=(i>=0)?s.substring(i+1):s;h=h.replace(/[^0-9a-f]/gi,'');if(h.length<n)return null;return h.substring(h.length-n);}"
-        "function M(a){let h=HX(send_command('m'+BigInt(a).toString(16)+',8'),16);return h?BigInt('0x'+h.match(/../g).reverse().join('')):0n;}"
-        "function Z(a){send_command('z0,'+BigInt(a).toString(16)+',4');}"
-        "function A(a){send_command('Z0,'+BigInt(a).toString(16)+',4');}"
+        "let K=0x%llx;let B=0x%llxn;let V='%s';"
+        "function W(o,v){let h=(BigInt(v)&0xFFFFFFFFn).toString(16).padStart(8,'0');"
+        "send_command('M'+(B+BigInt(o)).toString(16)+',4:'+h.match(/../g).reverse().join(''));}"
         "let z=send_command('Z0,'+K.toString(16)+',4');"
         "send_command('M'+B.toString(16)+',1:'+((z&&z.length)?'01':'02'));"
         "while(true){"
@@ -84,22 +124,17 @@ static void *kb_install(void *arg) {
         "let pm=/20:([0-9a-f]{16});/.exec(r);"
         "let pc=pm?parseInt(pm[1].match(/../g).reverse().join(''),16):0;"
         "if(pc===K){"
-        "n=n+1n;"
         "try{"
-        "let rx0=BigInt(R(r,'00'));let rx7=BigInt(R(r,'07'));"
-        "if(rx7!==lx7){lx7=rx7;cdv=0n;}"
-        "if(!cdv){if(rx7)cdv=M(rx7+0x60n);}"
-        "let mp=rx0?M(rx0+0x70n):0n;let cp=cdv?M(cdv+0x18n):0n;"
-        "let mine=(mp&&cp&&mp===cp)?1:0;"
-        "W(4,n);W(12,mine);"
-        "if(mine){send_command('P02=0100000000000000');}"
+        "send_command('z0,'+K.toString(16)+',4');"
+        "for(let j=0;j<4;j++){send_command('M'+(K+j*4).toString(16)+',4:'+V.substr(j*8,8));}"
+        "W(12,1);"
         "}catch(e){W(52,1);}"
-        "Z(K);if(t){send_command('vCont;s:'+t);}else{send_command('vCont;s');}A(K);continue;}"
+        "continue;}"
         "let hw=send_command('m'+pc.toString(16)+',4');"
         "if(hw){let i2=hw.indexOf(':');let h2=(i2>=0)?hw.substring(i2+1):hw;if(h2.substring(0,8)==='a0013ed4'){send_command('P20='+(pc+4).toString(16).padStart(16,'0'));continue;}}"
         "send_command('vCont;C'+sig+':'+(t||'1'));"
         "}",
-        (unsigned long long)addr, (unsigned long long)(uintptr_t)kb_buf);
+        (unsigned long long)addr, (unsigned long long)(uintptr_t)kb_buf, vhex);
 
     NSLog(@"[KB] script len=%zu", strlen(js));
 
