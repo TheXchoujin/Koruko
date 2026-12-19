@@ -3,13 +3,11 @@
 #import <mach/mach.h>
 #import <pthread.h>
 #import <unistd.h>
-#import <errno.h>
-#import <sys/mman.h>
-#import <libkern/OSCacheControl.h>
-
-#define KB_PAGE 0x4000ULL
+#import <string.h>
 
 extern int csops(pid_t, unsigned int, void *, size_t);
+
+static uint8_t kb_buf[64] __attribute__((aligned(16)));
 
 static uintptr_t kb_slide(void) {
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -21,26 +19,8 @@ static uintptr_t kb_slide(void) {
 }
 
 __attribute__((noinline, naked))
-static void *kb_jit_prepare(void *addr, size_t len) {
-    __asm__ volatile("mov x16, #1\n brk #0xf00d\n ret");
-}
-
-static int kb_prot(uintptr_t page) {
-    vm_address_t a = (vm_address_t)page;
-    vm_size_t sz = 0;
-    vm_region_basic_info_data_64_t info;
-    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t obj = MACH_PORT_NULL;
-    kern_return_t kr = vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
-                                    (vm_region_info_t)&info, &cnt, &obj);
-    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-    if (kr != KERN_SUCCESS) return -1;
-    return info.protection;
-}
-
-static bool kb_executable(uintptr_t page) {
-    int p = kb_prot(page);
-    return p >= 0 && (p & VM_PROT_EXECUTE);
+static void kb_send_script(const char *s, size_t len) {
+    __asm__ volatile("mov x16, #2\n brk #0xf00d\n ret");
 }
 
 static bool kb_can_exec(void) {
@@ -51,27 +31,6 @@ static bool kb_can_exec(void) {
     return dbg;
 }
 
-static uint8_t *kb_rw_alias(void *rx, size_t n) {
-    vm_address_t a = 0;
-    vm_prot_t p1 = 0, p2 = 0;
-    kern_return_t kr = vm_remap(mach_task_self(), &a, n, 0, VM_FLAGS_ANYWHERE,
-                                mach_task_self(), (vm_address_t)rx, FALSE,
-                                &p1, &p2, VM_INHERIT_NONE);
-    if (kr != KERN_SUCCESS) { NSLog(@"[KB] alias remap kr=%d", kr); return NULL; }
-    kern_return_t kp = vm_protect(mach_task_self(), a, n, FALSE,
-                                  VM_PROT_READ | VM_PROT_WRITE);
-    if (kp != KERN_SUCCESS) { NSLog(@"[KB] alias prot kr=%d", kp); return NULL; }
-    return (uint8_t *)a;
-}
-
-static bool (*orig_trigger)(int, int);
-
-static bool kb_trigger(int rate, int start) {
-    bool r = orig_trigger(rate, start);
-    NSLog(@"[KB] rate=%d -> %s", rate, r ? "MAKE" : "miss");
-    return r;
-}
-
 static void *kb_install(void *arg) {
     uintptr_t s = 0;
     for (int i = 0; i < 600 && !s; i++) { s = kb_slide(); if (!s) usleep(100000); }
@@ -79,76 +38,40 @@ static void *kb_install(void *arg) {
 
     if (!kb_can_exec()) { NSLog(@"[KB] not debugged - not installing"); return NULL; }
 
-    // ---- self test ----
-    void *trx = kb_jit_prepare(NULL, KB_PAGE);
-    NSLog(@"[KB] selftest rx=%p prot=%d", trx, trx ? kb_prot((uintptr_t)trx) : -1);
-    if (!trx) { NSLog(@"[KB] selftest alloc failed - aborting"); return NULL; }
-
-    uint8_t *tw = kb_rw_alias(trx, KB_PAGE);
-    if (!tw) { NSLog(@"[KB] selftest alias failed - aborting"); return NULL; }
-
-    ((uint32_t *)tw)[0] = 0x52800020;
-    ((uint32_t *)tw)[1] = 0xD65F03C0;
-    sys_icache_invalidate(tw, 8);
-
-    NSLog(@"[KB] selftest calling %p words=%08x %08x", trx,
-          ((uint32_t *)tw)[0], ((uint32_t *)tw)[1]);
-    int v = ((int (*)(void))trx)();
-    NSLog(@"[KB] selftest returned %d want 1", v);
-    if (v != 1) { NSLog(@"[KB] selftest failed - aborting"); return NULL; }
-
-    // ---- real work ----
     uintptr_t addr = s + 0x3016334;
-    uintptr_t page = addr & ~(KB_PAGE - 1);
-    uint32_t *p = (uint32_t *)addr;
-    NSLog(@"[KB] page=%p prot=%d addr=%p", (void *)page, kb_prot(page), (void *)addr);
-    NSLog(@"[KB] before=%08x %08x %08x %08x", p[0], p[1], p[2], p[3]);
+    NSLog(@"[KB] target=%p slide=%p", (void *)addr, (void *)s);
 
-    uint32_t saved[4];
-    memcpy(saved, p, 16);
+    char js[1200];
+    snprintf(js, sizeof js,
+        "let K=0x%llxn;let B=0x%llxn;let n=0n;"
+        "function L(v){let s='';for(let i=0;i<4;i++){s+=((v>>BigInt(8*i))&255n)"
+        ".toString(16).padStart(2,'0');}return s;}"
+        "let z=send_command('Z0,'+K.toString(16)+',4');"
+        "send_command('M'+B.toString(16)+',1:'+((z&&z.length)?'01':'02'));"
+        "log('KB z0='+z);"
+        "legacyCommands[0]=function(r){n=n+1n;"
+        "send_command('M'+(B+4n).toString(16)+',4:'+L(n));"
+        "send_command('M'+(B+8n).toString(16)+',4:'+L(x0));"
+        "log('KB hit '+x0+' '+x1);};",
+        (unsigned long long)addr, (unsigned long long)(uintptr_t)kb_buf);
 
-    // ---- trampoline ----
-    void *trx2 = kb_jit_prepare(NULL, KB_PAGE);
-    if (!trx2) { NSLog(@"[KB] tramp alloc failed - aborting"); return NULL; }
-    uint8_t *t = kb_rw_alias(trx2, KB_PAGE);
-    if (!t) { NSLog(@"[KB] tramp alias failed - aborting"); return NULL; }
+    NSLog(@"[KB] script len=%zu", strlen(js));
+    kb_send_script(js, strlen(js));
 
-    memcpy(t, saved, 16);
-    uint32_t *w = (uint32_t *)(t + 16);
-    w[0] = 0x58000050;
-    w[1] = 0xD61F0200;
-    *(uint64_t *)(w + 2) = (uint64_t)(addr + 16);
-    sys_icache_invalidate(t, 24);
+    usleep(300000);
+    NSLog(@"[KB] z0 status=%d", kb_buf[0]);
 
-    NSLog(@"[KB] tramp rx=%p alias=%p prot=%d words=%08x %08x", trx2, t,
-          kb_prot((uintptr_t)trx2), ((uint32_t *)t)[0], ((uint32_t *)t)[4]);
-    orig_trigger = (bool (*)(int, int))trx2;
-
-    // ---- reuse the page in place ----
-    kern_return_t kd = vm_deallocate(mach_task_self(), (vm_address_t)page, KB_PAGE);
-    NSLog(@"[KB] dealloc kr=%d prot=%d", kd, kb_prot(page));
-
-    kern_return_t kp = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
-                                  VM_PROT_READ | VM_PROT_WRITE);
-    NSLog(@"[KB] revoke protect kr=%d prot=%d", kp, kb_prot(page));
-    if (kp != KERN_SUCCESS) { NSLog(@"[KB] revoke failed - stopping"); return NULL; }
-
-    NSLog(@"[KB] after dealloc p0=%08x p1=%08x", p[0], p[1]);
-
-    p[0] = 0x58000050;
-    p[1] = 0xD61F0200;
-    *(uint64_t *)(p + 2) = (uint64_t)kb_trigger;
-    sys_icache_invalidate((void *)page, KB_PAGE);
-    NSLog(@"[KB] wrote stub %08x %08x", p[0], p[1]);
-
-    void *echo = kb_jit_prepare((void *)page, KB_PAGE);
-    NSLog(@"[KB] stamp echo=%p prot=%d exec=%d", echo, kb_prot(page), kb_executable(page));
-
-    kern_return_t kx = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
-                                  VM_PROT_READ | VM_PROT_EXECUTE);
-    NSLog(@"[KB] rx kr=%d prot=%d exec=%d", kx, kb_prot(page), kb_executable(page));
-    NSLog(@"[KB] at addr=%08x %08x", p[0], p[1]);
-    NSLog(@"[KB] install complete");
+    uint32_t last = 0;
+    for (int i = 0; i < 1500; i++) {
+        uint32_t c = 0, r = 0;
+        memcpy(&c, kb_buf + 4, 4);
+        if (c != last) {
+            last = c;
+            memcpy(&r, kb_buf + 8, 4);
+            NSLog(@"[KB] hit #%u rate=%d", c, (int)r);
+        }
+        usleep(200000);
+    }
     return NULL;
 }
 
