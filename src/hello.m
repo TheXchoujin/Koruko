@@ -15,6 +15,7 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #define KB_PAGE     0x4000ULL
 
 static volatile uint8_t kb_buf[256];
+static volatile uint32_t *kb_paddr = NULL;
 
 static uintptr_t kb_slide(void) {
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -57,6 +58,7 @@ static void *kb_poll(void *arg) {
         if (er != le)   { le = er;   NSLog(@"[KB] err=%u", er); }
         if (back != lb) { lb = back; NSLog(@"[KB] rawbytes=%08x", back); }
         if (q != lq)    { lq = q;    NSLog(@"[KB] stops=%u", q); }
+        if (kb_paddr) NSLog(@"[KB] textword=%08x", *kb_paddr);
         if (i % 25 == 0) NSLog(@"[KB] alive i=%d", i);
         usleep(200000);
     }
@@ -71,6 +73,7 @@ static void *kb_install(void *arg) {
     if (!kb_can_exec()) { NSLog(@"[KB] not debugged - not installing"); return NULL; }
 
     uintptr_t addr = s + KB_TARGET;
+    kb_paddr = (volatile uint32_t *)addr;
     NSLog(@"[KB] target=%p slide=%p", (void *)addr, (void *)s);
 
     uint8_t *pg = mmap(NULL, KB_PAGE, PROT_READ | PROT_WRITE,
@@ -82,4 +85,86 @@ static void *kb_install(void *arg) {
     uint32_t o1 = *(volatile uint32_t *)(addr + 4);
     uint32_t o2 = *(volatile uint32_t *)(addr + 8);
     uint32_t o3 = *(volatile uint32_t *)(addr + 12);
-    NSLog(@"[KB] orig=%08x %08x %08
+    NSLog(@"[KB] orig=%08x %08x %08x %08x", o0, o1, o2, o3);
+
+    uint32_t *st = (uint32_t *)pg;
+    int i = 0;
+    st[i++] = 0xF9403809;
+    st[i++] = 0xF94030EA;
+    st[i++] = 0xF9400D4A;
+    st[i++] = 0xEB0A013F;
+    st[i++] = 0x54000041;
+    st[i++] = 0x52800022;
+    st[i++] = o0;
+    st[i++] = o1;
+    st[i++] = o2;
+    st[i++] = o3;
+    st[i++] = 0x58000050;
+    st[i++] = 0xD61F0200;
+    uint64_t back = (uint64_t)(addr + 16);
+    memcpy(&st[i], &back, 8);
+
+    sys_icache_invalidate(pg, KB_PAGE);
+    NSLog(@"[KB] prep begin");
+    kb_jit_prepare(pg, KB_PAGE);
+    NSLog(@"[KB] prep done");
+
+    uint32_t v0 = 0x58000050;
+    uint32_t v1 = 0xD61F0200;
+    uint8_t vb[16];
+    memcpy(vb, &v0, 4);
+    memcpy(vb + 4, &v1, 4);
+    memcpy(vb + 8, &back, 8);
+    char vhex[40];
+    for (int k = 0; k < 16; k++) snprintf(vhex + 2 * k, 3, "%02x", vb[k]);
+    NSLog(@"[KB] veneer=%@", [NSString stringWithUTF8String:vhex]);
+
+    char js[3000];
+    snprintf(js, sizeof js,
+        "let K=0x%llx;let B=0x%llxn;let V='%s';let q=0n;"
+        "function W(o,v){let h=(BigInt(v)&0xFFFFFFFFn).toString(16).padStart(8,'0');"
+        "send_command('M'+(B+BigInt(o)).toString(16)+',4:'+h.match(/../g).reverse().join(''));}"
+        "function HX(s,n){if(!s)return null;let i=s.lastIndexOf(':');let h=(i>=0)?s.substring(i+1):s;"
+        "h=h.replace(/[^0-9a-f]/gi,'');if(h.length<n)return null;return h.substring(h.length-n);}"
+        "function M4(a){let h=HX(send_command('m'+BigInt(a).toString(16)+',4'),8);"
+        "return h?parseInt(h.match(/../g).reverse().join(''),16):0;}"
+        "let z=send_command('Z0,'+K.toString(16)+',4');"
+        "send_command('M'+B.toString(16)+',1:'+((z&&z.length)?'01':'02'));"
+        "W(24,M4(K));"
+        "while(true){"
+        "let r=send_command('c');"
+        "let tm=/thread:([0-9a-f]+);/.exec(r);let t=tm?tm[1]:null;"
+        "let sm=/^T([0-9a-f]{2})/.exec(r);let sig=sm?sm[1]:'05';"
+        "let pm=/20:([0-9a-f]{16});/.exec(r);"
+        "let pc=pm?parseInt(pm[1].match(/../g).reverse().join(''),16):0;"
+        "q=q+1n;W(28,q);"
+        "if(q%%8n===0n)W(24,M4(K));"
+        "if(pc===K){"
+        "try{"
+        "send_command('z0,'+K.toString(16)+',4');"
+        "for(let j=0;j<4;j++){send_command('M'+(K+j*4).toString(16)+',4:'+V.substr(j*8,8));}"
+        "W(12,1);"
+        "}catch(e){W(52,1);}"
+        "continue;}"
+        "let hw=send_command('m'+pc.toString(16)+',4');"
+        "if(hw){let i2=hw.indexOf(':');let h2=(i2>=0)?hw.substring(i2+1):hw;"
+        "if(h2.substring(0,8)==='a0013ed4'){send_command('P20='+(pc+4).toString(16).padStart(16,'0'));continue;}}"
+        "send_command('vCont;C'+sig+':'+(t||'1'));"
+        "}",
+        (unsigned long long)addr, (unsigned long long)(uintptr_t)kb_buf, vhex);
+
+    NSLog(@"[KB] script len=%zu", strlen(js));
+
+    pthread_t p;
+    pthread_create(&p, NULL, kb_poll, NULL);
+
+    kb_send_script(js, strlen(js));
+    return NULL;
+}
+
+__attribute__((constructor))
+static void kb_init(void) {
+    NSLog(@"[KB] loaded");
+    pthread_t t;
+    pthread_create(&t, NULL, kb_install, NULL);
+}
