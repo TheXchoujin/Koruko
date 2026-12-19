@@ -67,7 +67,7 @@ static void *kb_install(void *arg) {
 
     char js[4200];
     snprintf(js, sizeof js,
-        "let K=0x%llx;let B=0x%llxn;let n=0n;let cdv=0n;"
+        "let K=0x%llx;let B=0x%llxn;let n=0n;let cdv=0n;let lx7=0n;"
         "function L(v){v=BigInt(v);let s='';for(let i=0;i<4;i++){s+=((v>>BigInt(8*i))&255n).toString(16).padStart(2,'0');}return s;}"
         "function W(o,v){send_command('M'+(B+BigInt(o)).toString(16)+',4:'+L(v));}"
         "function R(r,nm){let m=new RegExp(nm+':([0-9a-f]{16});').exec(r);return m?parseInt(m[1].match(/../g).reverse().join(''),16):0;}"
@@ -86,9 +86,9 @@ static void *kb_install(void *arg) {
         "if(pc===K){"
         "n=n+1n;"
         "try{"
-        "let rx0=BigInt(R(r,'00'));"
-        "if(n%%32n===0n)cdv=0n;"
-        "if(!cdv){let rx7=BigInt(R(r,'07'));if(rx7)cdv=M(rx7+0x60n);}"
+        "let rx0=BigInt(R(r,'00'));let rx7=BigInt(R(r,'07'));"
+        "if(rx7!==lx7){lx7=rx7;cdv=0n;}"
+        "if(!cdv){if(rx7)cdv=M(rx7+0x60n);}"
         "let mp=rx0?M(rx0+0x70n):0n;let cp=cdv?M(cdv+0x18n):0n;"
         "let mine=(mp&&cp&&mp===cp)?1:0;"
         "W(4,n);W(12,mine);"
