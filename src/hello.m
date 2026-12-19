@@ -81,7 +81,27 @@ static void *kb_install(void *arg) {
     kb_pctrl = (volatile uint32_t *)ctrl;
     NSLog(@"[KB] target=%p ctrl=%p slide=%p", (void *)addr, (void *)ctrl, (void *)s);
 
-    char js[2600];
+    static char list[7000];
+    size_t lp = 0;
+    int count = 0;
+    const uint32_t *pg = (const uint32_t *)page;
+    for (uint32_t off = 0; off < 0x4000 && count < 400; off += 4) {
+        uint32_t w = pg[off / 4];
+        uint32_t prev = off ? pg[off / 4 - 1] : 0xD65F03C0;
+        bool pro = ((w & 0xFFC00000) == 0xA9800000) ||
+                   ((w & 0xFFC003FF) == 0xD10003FF) ||
+                   ((w & 0xFFC003FF) == 0xD10083FF) ||
+                   ((w & 0xFFFFFC1F) == 0xA9BF7BFD);
+        bool sep = (prev == 0xD65F03C0) || (prev == 0xD503201F) || (prev == 0);
+        if (pro && sep && off != 0x2334 && off != 0x35EC) {
+            lp += snprintf(list + lp, sizeof(list) - lp, "0x%llxn,",
+                           (unsigned long long)(page + off));
+            count++;
+        }
+    }
+    NSLog(@"[KB] candidates=%d", count);
+
+    static char js[11000];
     snprintf(js, sizeof js,
         "let K=0x%llxn;let K2=0x%llxn;let B=0x%llxn;let n=0n;let q=0n;let k2=0n;"
         "function L(v){let s='';for(let i=0;i<4;i++){s+=((v>>BigInt(8*i))&255n)"
@@ -93,9 +113,10 @@ static void *kb_install(void *arg) {
         "send_command('M'+B.toString(16)+',1:'+((z&&z.length)?'01':'02'));"
         "let z2=send_command('Z0,'+K2.toString(16)+',4');"
         "send_command('M'+(B+40n).toString(16)+',1:'+((z2&&z2.length)?'01':'02'));"
-        "let ins=send_command('m'+K.toString(16)+',4');"
-        "let u=0;for(let i=0;i<4;i++){u|=parseInt(ins.substr(i*2,2),16)<<(8*i);}"
-        "W(20,u>>>0);"
+        "let S=new Set([%s]);"
+        "let ok=0n;S.forEach(a=>{let r=send_command('Z0,'+a.toString(16)+',4');"
+        "if(r&&r.length)ok=ok+1n;});"
+        "W(44,ok);"
         "while(true){"
         "let r=send_command('c');"
         "q=q+1n;W(24,q);"
@@ -117,6 +138,13 @@ static void *kb_install(void *arg) {
         "send_command('vCont;s:'+t);"
         "send_command('Z0,'+K2.toString(16)+',4');"
         "continue;}"
+        "if(pc!==null&&S.has(BigInt(pc))){"
+        "W(32,3);"
+        "let a=BigInt(pc);"
+        "send_command('z0,'+a.toString(16)+',4');"
+        "send_command('vCont;s:'+t);"
+        "send_command('Z0,'+a.toString(16)+',4');"
+        "continue;}"
         "if(pc!==null){let ii=send_command('m'+pc.toString(16)+',4');"
         "let v=0;for(let i=0;i<4;i++){v|=parseInt(ii.substr(i*2,2),16)<<(8*i);}"
         "if(((v>>>5)&0xFFFF)===0xf00d){"
@@ -124,7 +152,7 @@ static void *kb_install(void *arg) {
         "let s2=/^T([0-9a-f]{2})/.exec(r);if(s2&&t)send_command('vCont;S'+s2[1]+':'+t);"
         "}",
         (unsigned long long)addr, (unsigned long long)ctrl,
-        (unsigned long long)(uintptr_t)kb_buf);
+        (unsigned long long)(uintptr_t)kb_buf, list);
 
     NSLog(@"[KB] script len=%zu", strlen(js));
 
