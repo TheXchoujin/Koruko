@@ -51,7 +51,6 @@ static bool kb_can_exec(void) {
     return dbg;
 }
 
-// second, writable mapping of the same physical pages as rx
 static uint8_t *kb_rw_alias(void *rx, size_t n) {
     vm_address_t a = 0;
     vm_prot_t p1 = 0, p2 = 0;
@@ -80,7 +79,7 @@ static void *kb_install(void *arg) {
 
     if (!kb_can_exec()) { NSLog(@"[KB] not debugged - not installing"); return NULL; }
 
-    // ---- self test: debugger-allocated page, called for real ----
+    // ---- self test ----
     void *trx = kb_jit_prepare(NULL, KB_PAGE);
     NSLog(@"[KB] selftest rx=%p prot=%d", trx, trx ? kb_prot((uintptr_t)trx) : -1);
     if (!trx) { NSLog(@"[KB] selftest alloc failed - aborting"); return NULL; }
@@ -88,8 +87,8 @@ static void *kb_install(void *arg) {
     uint8_t *tw = kb_rw_alias(trx, KB_PAGE);
     if (!tw) { NSLog(@"[KB] selftest alias failed - aborting"); return NULL; }
 
-    ((uint32_t *)tw)[0] = 0x52800020;   // mov w0, #1
-    ((uint32_t *)tw)[1] = 0xD65F03C0;   // ret
+    ((uint32_t *)tw)[0] = 0x52800020;
+    ((uint32_t *)tw)[1] = 0xD65F03C0;
     sys_icache_invalidate(tw, 8);
 
     NSLog(@"[KB] selftest calling %p words=%08x %08x", trx,
@@ -116,8 +115,8 @@ static void *kb_install(void *arg) {
 
     memcpy(t, saved, 16);
     uint32_t *w = (uint32_t *)(t + 16);
-    w[0] = 0x58000050;                  // ldr x16, #8
-    w[1] = 0xD61F0200;                  // br x16
+    w[0] = 0x58000050;
+    w[1] = 0xD61F0200;
     *(uint64_t *)(w + 2) = (uint64_t)(addr + 16);
     sys_icache_invalidate(t, 24);
 
@@ -125,7 +124,7 @@ static void *kb_install(void *arg) {
           kb_prot((uintptr_t)trx2), ((uint32_t *)t)[0], ((uint32_t *)t)[4]);
     orig_trigger = (bool (*)(int, int))trx2;
 
-    // ---- target page: blessed copy ----
+    // ---- blessed copy of the target page ----
     void *prx = kb_jit_prepare(NULL, KB_PAGE);
     if (!prx) { NSLog(@"[KB] page alloc failed - aborting"); return NULL; }
     uint8_t *pw = kb_rw_alias(prx, KB_PAGE);
@@ -139,26 +138,32 @@ static void *kb_install(void *arg) {
     sys_icache_invalidate(pw, KB_PAGE);
     NSLog(@"[KB] copy ready rx=%p alias=%p", prx, pw);
 
-    // ---- clear the signed page out of the way ----
+    // ---- free the signed page, then drop the copy into the hole ----
     kern_return_t kd = vm_deallocate(mach_task_self(), (vm_address_t)page, KB_PAGE);
     NSLog(@"[KB] dealloc kr=%d prot=%d", kd, kb_prot(page));
-
-    void *mf = mmap((void *)page, KB_PAGE, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-    NSLog(@"[KB] mapfixed=%p errno=%d prot=%d", mf, errno, kb_prot(page));
-    if (mf == MAP_FAILED) { NSLog(@"[KB] mapfixed failed - stopping"); return NULL; }
-
-    memcpy((void *)page, pw, KB_PAGE);
-    sys_icache_invalidate((void *)page, KB_PAGE);
-    NSLog(@"[KB] bytes in place %08x %08x", p[0], p[1]);
+    if (kd != KERN_SUCCESS) { NSLog(@"[KB] dealloc failed - stopping"); return NULL; }
 
     vm_address_t dst = (vm_address_t)page;
     vm_prot_t gp = 0, gm = 0;
-    kern_return_t kr = vm_remap(mach_task_self(), &dst, KB_PAGE, 0,
-                                VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+    kern_return_t kr = vm_remap(mach_task_self(), &dst, KB_PAGE, 0, VM_FLAGS_FIXED,
                                 mach_task_self(), (vm_address_t)prx, FALSE,
                                 &gp, &gm, VM_INHERIT_NONE);
-    NSLog(@"[KB] remap kr=%d prot=%d max=%d", kr, gp, gm);
+    NSLog(@"[KB] remap kr=%d dst=%p prot=%d max=%d", kr, (void *)dst, gp, gm);
+
+    if (kr != KERN_SUCCESS) {
+        vm_address_t fill = (vm_address_t)page;
+        kern_return_t ka = vm_allocate(mach_task_self(), &fill, KB_PAGE,
+                                       VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE);
+        NSLog(@"[KB] fill alloc kr=%d addr=%p", ka, (void *)fill);
+        if (ka == KERN_SUCCESS) {
+            memcpy((void *)page, pw, KB_PAGE);
+            sys_icache_invalidate((void *)page, KB_PAGE);
+        }
+        NSLog(@"[KB] remap failed bytes=%08x %08x prot=%d exec=%d",
+              p[0], p[1], kb_prot(page), kb_executable(page));
+        return NULL;
+    }
+
     sys_icache_invalidate((void *)page, KB_PAGE);
     NSLog(@"[KB] at addr=%08x %08x prot=%d exec=%d",
           p[0], p[1], kb_prot(page), kb_executable(page));
