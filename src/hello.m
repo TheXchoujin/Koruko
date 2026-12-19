@@ -124,49 +124,30 @@ static void *kb_install(void *arg) {
           kb_prot((uintptr_t)trx2), ((uint32_t *)t)[0], ((uint32_t *)t)[4]);
     orig_trigger = (bool (*)(int, int))trx2;
 
-    // ---- blessed copy of the target page ----
-    void *prx = kb_jit_prepare(NULL, KB_PAGE);
-    if (!prx) { NSLog(@"[KB] page alloc failed - aborting"); return NULL; }
-    uint8_t *pw = kb_rw_alias(prx, KB_PAGE);
-    if (!pw) { NSLog(@"[KB] page alias failed - aborting"); return NULL; }
-
-    memcpy(pw, (void *)page, KB_PAGE);
-    uint32_t *q = (uint32_t *)(pw + (addr - page));
-    q[0] = 0x58000050;
-    q[1] = 0xD61F0200;
-    *(uint64_t *)(q + 2) = (uint64_t)kb_trigger;
-    sys_icache_invalidate(pw, KB_PAGE);
-    NSLog(@"[KB] copy ready rx=%p alias=%p", prx, pw);
-
-    // ---- free the signed page, then drop the copy into the hole ----
+    // ---- reuse the page in place ----
     kern_return_t kd = vm_deallocate(mach_task_self(), (vm_address_t)page, KB_PAGE);
     NSLog(@"[KB] dealloc kr=%d prot=%d", kd, kb_prot(page));
-    if (kd != KERN_SUCCESS) { NSLog(@"[KB] dealloc failed - stopping"); return NULL; }
 
-    vm_address_t dst = (vm_address_t)page;
-    vm_prot_t gp = 0, gm = 0;
-    kern_return_t kr = vm_remap(mach_task_self(), &dst, KB_PAGE, 0, VM_FLAGS_FIXED,
-                                mach_task_self(), (vm_address_t)prx, FALSE,
-                                &gp, &gm, VM_INHERIT_NONE);
-    NSLog(@"[KB] remap kr=%d dst=%p prot=%d max=%d", kr, (void *)dst, gp, gm);
+    kern_return_t kp = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
+                                  VM_PROT_READ | VM_PROT_WRITE);
+    NSLog(@"[KB] revoke protect kr=%d prot=%d", kp, kb_prot(page));
+    if (kp != KERN_SUCCESS) { NSLog(@"[KB] revoke failed - stopping"); return NULL; }
 
-    if (kr != KERN_SUCCESS) {
-        vm_address_t fill = (vm_address_t)page;
-        kern_return_t ka = vm_allocate(mach_task_self(), &fill, KB_PAGE,
-                                       VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE);
-        NSLog(@"[KB] fill alloc kr=%d addr=%p", ka, (void *)fill);
-        if (ka == KERN_SUCCESS) {
-            memcpy((void *)page, pw, KB_PAGE);
-            sys_icache_invalidate((void *)page, KB_PAGE);
-        }
-        NSLog(@"[KB] remap failed bytes=%08x %08x prot=%d exec=%d",
-              p[0], p[1], kb_prot(page), kb_executable(page));
-        return NULL;
-    }
+    NSLog(@"[KB] after dealloc p0=%08x p1=%08x", p[0], p[1]);
 
+    p[0] = 0x58000050;
+    p[1] = 0xD61F0200;
+    *(uint64_t *)(p + 2) = (uint64_t)kb_trigger;
     sys_icache_invalidate((void *)page, KB_PAGE);
-    NSLog(@"[KB] at addr=%08x %08x prot=%d exec=%d",
-          p[0], p[1], kb_prot(page), kb_executable(page));
+    NSLog(@"[KB] wrote stub %08x %08x", p[0], p[1]);
+
+    void *echo = kb_jit_prepare((void *)page, KB_PAGE);
+    NSLog(@"[KB] stamp echo=%p prot=%d exec=%d", echo, kb_prot(page), kb_executable(page));
+
+    kern_return_t kx = vm_protect(mach_task_self(), (vm_address_t)page, KB_PAGE, FALSE,
+                                  VM_PROT_READ | VM_PROT_EXECUTE);
+    NSLog(@"[KB] rx kr=%d prot=%d exec=%d", kx, kb_prot(page), kb_executable(page));
+    NSLog(@"[KB] at addr=%08x %08x", p[0], p[1]);
     NSLog(@"[KB] install complete");
     return NULL;
 }
