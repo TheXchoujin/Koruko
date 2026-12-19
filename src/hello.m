@@ -61,10 +61,10 @@ static void *kb_install(void *arg) {
     uintptr_t addr = s + KB_TARGET;
     NSLog(@"[KB] target=%p slide=%p", (void *)addr, (void *)s);
 
-    // Minimal per-shot work: on each CalShootRate hit, read x0/x7 for free from
-    // the stop packet, compare the shooter to the (cached) local player, and
-    // force forceGoal=1 only on your shots. No per-shot logging, no manual
-    // step-over (debugserver steps over its own Z0 on 'c'). ~2 round-trips/hit.
+    // Per CalShootRate hit: read x0/x7 free from the stop packet, compare the
+    // shooter to the cached local player, force forceGoal=1 only on your shots,
+    // then MANUAL step-over (remove bp / single-step / reinsert). The manual
+    // step-over is required -- this stub does NOT auto-step on 'c'.
     char js[3200];
     snprintf(js, sizeof js,
         "let K=0x%llx;let B=0x%llxn;let n=0n;let fc=0n;let cp=0n;let lx7=0n;"
@@ -90,6 +90,9 @@ static void *kb_install(void *arg) {
         "if(mp&&cp&&mp===cp){send_command('P02=0100000000000000');fc=fc+1n;}"
         "}catch(e){W(52,1);}"
         "if(n%%16n===0n){W(4,n);W(8,fc);}"
+        "send_command('z0,'+K.toString(16)+',4');"
+        "if(t){send_command('vCont;s:'+t);}else{send_command('vCont;s');}"
+        "send_command('Z0,'+K.toString(16)+',4');"
         "continue;}"
         "let hw=send_command('m'+pc.toString(16)+',4');"
         "if(hw){let i2=hw.indexOf(':');let h2=(i2>=0)?hw.substring(i2+1):hw;if(h2.substring(0,8)==='a0013ed4'){send_command('P20='+(pc+4).toString(16).padStart(16,'0'));continue;}}"
