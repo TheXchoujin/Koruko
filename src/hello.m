@@ -125,7 +125,7 @@ static void *kb_install(void *arg) {
           kb_prot((uintptr_t)trx2), ((uint32_t *)t)[0], ((uint32_t *)t)[4]);
     orig_trigger = (bool (*)(int, int))trx2;
 
-    // ---- target page ----
+    // ---- target page: blessed copy ----
     void *prx = kb_jit_prepare(NULL, KB_PAGE);
     if (!prx) { NSLog(@"[KB] page alloc failed - aborting"); return NULL; }
     uint8_t *pw = kb_rw_alias(prx, KB_PAGE);
@@ -137,6 +137,20 @@ static void *kb_install(void *arg) {
     q[1] = 0xD61F0200;
     *(uint64_t *)(q + 2) = (uint64_t)kb_trigger;
     sys_icache_invalidate(pw, KB_PAGE);
+    NSLog(@"[KB] copy ready rx=%p alias=%p", prx, pw);
+
+    // ---- clear the signed page out of the way ----
+    kern_return_t kd = vm_deallocate(mach_task_self(), (vm_address_t)page, KB_PAGE);
+    NSLog(@"[KB] dealloc kr=%d prot=%d", kd, kb_prot(page));
+
+    void *mf = mmap((void *)page, KB_PAGE, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    NSLog(@"[KB] mapfixed=%p errno=%d prot=%d", mf, errno, kb_prot(page));
+    if (mf == MAP_FAILED) { NSLog(@"[KB] mapfixed failed - stopping"); return NULL; }
+
+    memcpy((void *)page, pw, KB_PAGE);
+    sys_icache_invalidate((void *)page, KB_PAGE);
+    NSLog(@"[KB] bytes in place %08x %08x", p[0], p[1]);
 
     vm_address_t dst = (vm_address_t)page;
     vm_prot_t gp = 0, gm = 0;
@@ -144,12 +158,11 @@ static void *kb_install(void *arg) {
                                 VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
                                 mach_task_self(), (vm_address_t)prx, FALSE,
                                 &gp, &gm, VM_INHERIT_NONE);
-    NSLog(@"[KB] page remap kr=%d prot=%d max=%d", kr, gp, gm);
-    if (kr != KERN_SUCCESS) { NSLog(@"[KB] page remap failed - page untouched"); return NULL; }
-
+    NSLog(@"[KB] remap kr=%d prot=%d max=%d", kr, gp, gm);
     sys_icache_invalidate((void *)page, KB_PAGE);
-    NSLog(@"[KB] at addr=%08x %08x %08x %08x", p[0], p[1], p[2], p[3]);
-    NSLog(@"[KB] install complete prot=%d exec=%d", kb_prot(page), kb_executable(page));
+    NSLog(@"[KB] at addr=%08x %08x prot=%d exec=%d",
+          p[0], p[1], kb_prot(page), kb_executable(page));
+    NSLog(@"[KB] install complete");
     return NULL;
 }
 
