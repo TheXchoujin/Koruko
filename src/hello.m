@@ -100,7 +100,7 @@ static void *kb_install(void *arg) {
         "let pm=/20:([0-9a-f]{16});/.exec(r);"
         "let pc=pm?parseInt(pm[1].match(/../g).reverse().join(''),16):0;"
         "q=q+1n;W(28,q);W(32,pc);"
-        "if(q%64n===0n)W(24,M4(K));"
+        "if(q%%64n===0n)W(24,M4(K));"
         "if(pc===K){"
         "let st=P('1');let wf=P('2');let rx0=P('0');let rx6=P('6');n=n+1n;"
         "let mp=rx0?M(rx0+0x70n):0n;let cd=rx6?M(rx6+0x60n):0n;"
