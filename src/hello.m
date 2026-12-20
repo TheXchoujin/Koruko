@@ -12,6 +12,7 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #define KB_TARGET   0x2DEE63CULL
 
 static volatile uint8_t kb_buf[256];
+static volatile uint32_t *kb_vaddr = NULL;   // = target, for app-side bp readback
 
 static uintptr_t kb_slide(void) {
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -36,21 +37,23 @@ static bool kb_can_exec(void) {
 }
 
 static void *kb_poll(void *arg) {
-    uint32_t ls = 0xFFFFFFFF, le = 0xFFFFFFFF, ln = 0xFFFFFFFF, lz = 0xFFFFFFFF, lr = 0xFFFFFFFF;
+    uint32_t ls = 0xFFFFFFFF, le = 0xFFFFFFFF, ln = 0xFFFFFFFF, lz = 0xFFFFFFFF, lr = 0xFFFFFFFF, lb = 0xFFFFFFFF;
     for (int i = 0; i < 6000; i++) {   // ~20 minutes
-        uint32_t st = 0, er = 0, n = 0, fc = 0, zf = 0, rf = 0;
+        uint32_t st = 0, er = 0, n = 0, fc = 0, zf = 0, rf = 0, bp = 0;
         memcpy(&st, (void *)(kb_buf + 0),  4);
         memcpy(&n,  (void *)(kb_buf + 4),  4);
         memcpy(&fc, (void *)(kb_buf + 8),  4);
         memcpy(&er, (void *)(kb_buf + 52), 4);
         memcpy(&zf, (void *)(kb_buf + 56), 4);
         memcpy(&rf, (void *)(kb_buf + 60), 4);
+        if (kb_vaddr) bp = *kb_vaddr;             // actual byte at the breakpoint (not shadowed)
         if (st != ls) { ls = st; NSLog(@"[KB] z0 status=%u", st); }
         if (er != le) { le = er; NSLog(@"[KB] err=%u", er); }
         if (zf != lz) { lz = zf; NSLog(@"[KB] z0_remove_fail=%u", zf); }
         if (rf != lr) { lr = rf; NSLog(@"[KB] z0_rearm_fail=%u", rf); }
+        if (bp != lb) { lb = bp; NSLog(@"[KB] bp_now=%08x", bp); }
         if (n  != ln) { ln = n;  NSLog(@"[KB] hits=%u forced=%u", n, fc); }
-        if (i % 25 == 0) NSLog(@"[KB] alive i=%d hits=%u forced=%u", i, n, fc);
+        if (i % 25 == 0) NSLog(@"[KB] alive i=%d hits=%u forced=%u bp_now=%08x", i, n, fc, bp);
         usleep(200000);
     }
     return NULL;
@@ -64,19 +67,14 @@ static void *kb_install(void *arg) {
     if (!kb_can_exec()) { NSLog(@"[KB] not debugged - not installing"); return NULL; }
 
     uintptr_t addr = s + KB_TARGET;
+    kb_vaddr = (volatile uint32_t *)addr;
 
-    // Original first instruction, restored via M if z0 (bp removal) fails.
     uint32_t o0 = *(volatile uint32_t *)addr;
     char o0hex[9];
     snprintf(o0hex, sizeof o0hex, "%02x%02x%02x%02x",
              o0 & 0xff, (o0 >> 8) & 0xff, (o0 >> 16) & 0xff, (o0 >> 24) & 0xff);
     NSLog(@"[KB] target=%p slide=%p orig0=%08x", (void *)addr, (void *)s, o0);
 
-    // Per CalShootRate hit (~once per shot): read x0/x7 free from the stop
-    // packet, compare shooter to cached local player, force only your shots.
-    // ok() treats an "E.." gdb reply as failure. Manual step-over with an
-    // M-write fallback if z0-remove fails. (Read-back verification is useless
-    // here -- debugserver shadows gdb reads of a bp address.)
     char js[3600];
     snprintf(js, sizeof js,
         "let K=0x%llx;let B=0x%llxn;let O0='%s';let n=0n;let fc=0n;let cp=0n;let lx7=-1n;"
